@@ -1220,39 +1220,41 @@ async def _download_tg_video_telethon_bot(chat_id, msg_id, dest_path):
     return os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000
 
 
-def _upload_reel_to_telegram(chat_id, video_path, thumb_path, caption):
-    """Upload finished TikTok reel via Bot API (<= 49 MB) or Telethon bot_token (> 49 MB)."""
-    size_mb = os.path.getsize(video_path) / (1024 * 1024)
-    if size_mb <= 49.0:
-        print(f"Uploading reel ({size_mb:.1f} MB) via Telegram Bot API...")
-        files = {"video": (os.path.basename(video_path), open(video_path, "rb"), "video/mp4")}
-        data = {
-            "chat_id": str(chat_id),
-            "caption": caption[:1024],
-            "supports_streaming": "true",
-            "width": str(TIKTOK_WIDTH),
-            "height": str(TIKTOK_HEIGHT),
-            "duration": str(int(round(media_duration(video_path)))),
-        }
-        try:
-            if thumb_path and os.path.exists(thumb_path):
-                files["thumbnail"] = (os.path.basename(thumb_path), open(thumb_path, "rb"), "image/jpeg")
-            r = requests.post(_tg_bot_url("sendVideo"), data=data, files=files, timeout=600)
-            r.raise_for_status()
-            return True
-        finally:
-            for _, fobj, _ in files.values():
-                try:
-                    fobj.close()
-                except Exception:
-                    pass
+def _upload_via_curl_bot_api(chat_id, video_path, thumb_path, caption, dur_sec):
+    """Fallback uploader using native curl HTTP/2 + built-in retries (immune to urllib3 SSL 104 resets)."""
+    cmd = [
+        "curl", "-fsSL",
+        "--retry", "4",
+        "--retry-delay", "4",
+        "--retry-all-errors",
+        "--max-time", "600",
+        "-F", f"chat_id={chat_id}",
+        "-F", f"caption={caption[:1024]}",
+        "-F", "supports_streaming=true",
+        "-F", f"width={TIKTOK_WIDTH}",
+        "-F", f"height={TIKTOK_HEIGHT}",
+        "-F", f"duration={dur_sec}",
+        "-F", f"video=@{video_path};type=video/mp4",
+    ]
+    if thumb_path and os.path.exists(thumb_path):
+        cmd += ["-F", f"thumbnail=@{thumb_path};type=image/jpeg"]
+    cmd.append(_tg_bot_url("sendVideo"))
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=660)
+    if res.returncode != 0:
+        raise RuntimeError(f"curl sendVideo failed (rc={res.returncode}): {(res.stderr or res.stdout)[-300:]}")
+    try:
+        j = json.loads(res.stdout or "{}")
+        if not j.get("ok"):
+            raise RuntimeError(f"Telegram API error: {str(j)[:250]}")
+    except json.JSONDecodeError:
+        pass
+    return True
 
-    # > 49 MB -> Telethon bot_token (up to 2 GB)
+
+def _upload_via_telethon_bot(chat_id, video_path, thumb_path, caption, dur_sec):
+    """Chunked MTProto uploader via Telethon bot_token (handles up to 2 GB cleanly)."""
     if not (HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN):
-        raise RuntimeError(f"Reel is {size_mb:.1f} MB (> 49 MB Bot API limit). Set TELEGRAM_API_ID & TELEGRAM_API_HASH.")
-
-    print(f"Uploading large reel ({size_mb:.1f} MB) via Telethon MTProto bot...")
-    final_dur = int(round(media_duration(video_path)))
+        raise RuntimeError("Telethon credentials (TELEGRAM_API_ID / TELEGRAM_API_HASH) not set.")
 
     async def _send_mtproto():
         sess_file = tempfile.mktemp(prefix="tg_ul_bot_")
@@ -1268,7 +1270,7 @@ def _upload_reel_to_telegram(chat_id, video_path, thumb_path, caption):
                 supports_streaming=True,
                 attributes=[
                     DocumentAttributeVideo(
-                        duration=final_dur,
+                        duration=dur_sec,
                         w=TIKTOK_WIDTH,
                         h=TIKTOK_HEIGHT,
                         supports_streaming=True,
@@ -1286,6 +1288,77 @@ def _upload_reel_to_telegram(chat_id, video_path, thumb_path, caption):
     asyncio.run(_send_mtproto())
     return True
 
+
+def _upload_reel_to_telegram(chat_id, video_path, thumb_path, caption):
+    """
+    Bulletproof 3-layer Telegram uploader (fixes ConnectionResetError 104):
+    1. <= 49 MB: Native curl HTTP/2 with automatic retries -> Python requests retry fallback
+    2. > 49 MB (or if Bot API fails): Telethon MTProto chunked upload (up to 2 GB)
+    """
+    size_mb = os.path.getsize(video_path) / (1024 * 1024)
+    dur_sec = int(round(media_duration(video_path)))
+    last_err = None
+
+    if size_mb <= 49.0:
+        # Layer 1: Native curl (most reliable on GitHub Actions against SSL 104 resets)
+        if shutil.which("curl"):
+            try:
+                print(f"Uploading reel ({size_mb:.1f} MB) via curl Telegram Bot API...")
+                return _upload_via_curl_bot_api(chat_id, video_path, thumb_path, caption, dur_sec)
+            except Exception as ce:
+                last_err = ce
+                print(f"curl upload warning ({str(ce)[:140]}), trying Python requests with retries...")
+
+        # Layer 2: Python requests with fresh Session + exponential backoff retries
+        for attempt in range(1, 5):
+            sess = requests.Session()
+            files = {}
+            try:
+                print(f"Uploading reel ({size_mb:.1f} MB) via requests (attempt {attempt}/4)...")
+                files["video"] = (os.path.basename(video_path), open(video_path, "rb"), "video/mp4")
+                if thumb_path and os.path.exists(thumb_path):
+                    files["thumbnail"] = (os.path.basename(thumb_path), open(thumb_path, "rb"), "image/jpeg")
+                data = {
+                    "chat_id": str(chat_id),
+                    "caption": caption[:1024],
+                    "supports_streaming": "true",
+                    "width": str(TIKTOK_WIDTH),
+                    "height": str(TIKTOK_HEIGHT),
+                    "duration": str(dur_sec),
+                }
+                r = sess.post(
+                    _tg_bot_url("sendVideo"),
+                    data=data,
+                    files=files,
+                    headers={"Connection": "close"},
+                    timeout=(30, 600),
+                )
+                r.raise_for_status()
+                return True
+            except Exception as re_err:
+                last_err = re_err
+                print(f"requests upload attempt {attempt}/4 failed: {str(re_err)[:140]}")
+                time.sleep(attempt * 4)
+            finally:
+                for _, fobj, _ in files.values():
+                    try:
+                        fobj.close()
+                    except Exception:
+                        pass
+                sess.close()
+
+    # Layer 3: Telethon MTProto chunked upload (up to 2 GB, or fallback if Bot API failed)
+    if HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN:
+        for attempt in range(1, 4):
+            try:
+                print(f"Uploading reel ({size_mb:.1f} MB) via Telethon MTProto (attempt {attempt}/3)...")
+                return _upload_via_telethon_bot(chat_id, video_path, thumb_path, caption, dur_sec)
+            except Exception as te:
+                last_err = te
+                print(f"Telethon upload attempt {attempt}/3 failed: {str(te)[:140]}")
+                time.sleep(attempt * 4)
+
+    raise RuntimeError(f"All Telegram upload methods failed: {last_err}")
 
 def _process_telegram_bot_updates_once():
     """
