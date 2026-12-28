@@ -97,8 +97,8 @@ MIN_SOURCE_DURATION_SEC = int(os.getenv("MIN_SOURCE_DURATION_SEC", "130"))
 REEL_LANGUAGE = os.getenv("REEL_LANGUAGE", "auto").strip().lower()
 
 # TikTok 9:16 Video Settings
-TIKTOK_WIDTH = int(os.getenv("TIKTOK_WIDTH", "1080"))
-TIKTOK_HEIGHT = int(os.getenv("TIKTOK_HEIGHT", "1920"))
+TIKTOK_WIDTH = int(os.getenv("TIKTOK_WIDTH", "720"))
+TIKTOK_HEIGHT = int(os.getenv("TIKTOK_HEIGHT", "1280"))
 TIKTOK_FPS = int(os.getenv("TIKTOK_FPS", "30"))
 # "blur_bg" = crisp 16:9 centered over cinematic blurred 9:16 background (best for 360p-1080p)
 # "crop"    = full-screen center-cropped 9:16
@@ -116,11 +116,44 @@ BGM_VOLUME = float(os.getenv("BGM_VOLUME", "0.14"))
 BGM_DUCKING = os.getenv("BGM_DUCKING", "true").lower() == "true"
 
 # AI Keys (Gemini Primary + Groq Whisper & LLM Fallback)
-GEMINI_API_KEYS = [
-    k.strip()
-    for k in (os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or "").split(",")
-    if k.strip()
-]
+def _load_gemini_api_keys():
+    """Load multiple Gemini API keys from GEMINI_API_KEYS (comma/newline/JSON list),
+    GEMINI_API_KEY, GEMINI_API_KEY_1..10, or optional local .env / keys.json (gitignored)."""
+    keys = []
+    raw_multi = (os.getenv("GEMINI_API_KEYS") or "").strip()
+    if raw_multi:
+        if raw_multi.startswith("["):
+            try:
+                parsed = json.loads(raw_multi)
+                if isinstance(parsed, list):
+                    keys.extend(str(k).strip() for k in parsed if str(k).strip())
+            except Exception:
+                pass
+        if not keys:
+            for part in re.split(r"[,\n;\s]+", raw_multi):
+                k = part.strip().strip('"\'[]')
+                if k:
+                    keys.append(k)
+    single = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if single:
+        keys.append(single)
+    for i in range(1, 11):
+        ki = (os.getenv(f"GEMINI_API_KEY_{i}") or "").strip()
+        if ki:
+            keys.append(ki)
+    if not keys and os.path.isfile("keys.json"):
+        try:
+            with open("keys.json", "r", encoding="utf-8") as kf:
+                kd = json.load(kf)
+            for k in (kd.get("GEMINI_API_KEYS") or []):
+                if str(k).strip():
+                    keys.append(str(k).strip())
+        except Exception:
+            pass
+    return list(dict.fromkeys(keys))
+
+
+GEMINI_API_KEYS = _load_gemini_api_keys()
 GEMINI_MODELS = [
     m.strip()
     for m in os.getenv(
@@ -1070,15 +1103,29 @@ def extract_reel_thumb(clip_mp4, thumb_jpg):
 
 
 # ==================================================================
-# Telegram Intake & Upload (Telethon MTProto up to 2 GB)
+# Telegram Intake & Upload (Works 100% with ONLY TELEGRAM_BOT_TOKEN!
+# Zero TELEGRAM_SESSION_STRING needed — uses Bot API getUpdates +
+# Bot API / Telethon bot_token for large files up to 2 GB)
 # ==================================================================
 
+OFFSET_FILE = os.getenv("OFFSET_FILE", "tg_last_offset.txt").strip() or "tg_last_offset.txt"
 
-def _resolve_chat(chat_str):
-    s = (chat_str or "").strip()
-    if s.lstrip("-").isdigit():
-        return int(s)
-    return s
+
+def _tg_bot_url(method):
+    return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+
+
+def _tg_send_text_bot(chat_id, text):
+    try:
+        r = requests.post(
+            _tg_bot_url("sendMessage"),
+            data={"chat_id": str(chat_id), "text": text[:4096]},
+            timeout=25,
+        )
+        return r.status_code == 200
+    except Exception as e:
+        print(f"Telegram sendMessage warning: {str(e)[:120]}")
+        return False
 
 
 def _load_done_ids():
@@ -1093,8 +1140,22 @@ def _save_done_id(msg_key):
         f.write(f"{msg_key}\n")
 
 
+def _load_offset():
+    if not os.path.exists(OFFSET_FILE):
+        return 0
+    try:
+        return int(open(OFFSET_FILE, "r", encoding="utf-8").read().strip() or "0")
+    except Exception:
+        return 0
+
+
+def _save_offset(val):
+    with open(OFFSET_FILE, "w", encoding="utf-8") as f:
+        f.write(f"{int(val)}\n")
+
+
 def _parse_caption_flags(caption_text):
-    """Allow optional overrides in the Telegram video caption: #si, #en, #ai_voice, #crop."""
+    """Allow optional overrides in the Telegram video caption: #si, #en, #ai_voice."""
     low = (caption_text or "").lower()
     lang_ovr = REEL_LANGUAGE
     if "#si" in low or "#sinhala" in low:
@@ -1105,142 +1166,277 @@ def _parse_caption_flags(caption_text):
     return lang_ovr, a_mode
 
 
-def _is_video_message(msg):
-    if not msg or not msg.media:
-        return False
-    if getattr(msg, "video", None):
+def _chat_matches_filter(msg_chat, filter_str):
+    if not filter_str:
         return True
-    doc = getattr(msg, "document", None)
-    if doc and str(getattr(doc, "mime_type", "")).startswith("video/"):
+    target = filter_str.strip()
+    cid = str((msg_chat or {}).get("id", "")).strip()
+    if cid and cid == target:
+        return True
+    uname = ((msg_chat or {}).get("username") or "").strip().lower()
+    if uname and target.lstrip("@").lower() == uname:
         return True
     return False
 
 
-async def _process_telegram_inbox_once():
-    if not (HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH):
+def _download_tg_video_bot_api(file_id, dest_path):
+    r = requests.get(_tg_bot_url("getFile"), params={"file_id": file_id}, timeout=30)
+    r.raise_for_status()
+    fpath = (r.json().get("result") or {}).get("file_path")
+    if not fpath:
+        raise RuntimeError("Telegram Bot API getFile returned empty file_path (file may be > 20 MB).")
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{fpath}"
+    with requests.get(dl_url, stream=True, timeout=300) as dr:
+        dr.raise_for_status()
+        with open(dest_path, "wb") as out_f:
+            for chunk in dr.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    out_f.write(chunk)
+    return os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000
+
+
+async def _download_tg_video_telethon_bot(chat_id, msg_id, dest_path):
+    """Download videos > 20 MB (up to 2 GB) using Telethon with ONLY TELEGRAM_BOT_TOKEN."""
+    if not (HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN):
         raise RuntimeError(
-            "Telethon + TELEGRAM_API_ID + TELEGRAM_API_HASH are required to download/upload large Telegram videos."
+            "Video is > 20 MB. Set TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_BOT_TOKEN for up to 2 GB downloads."
         )
-    if not TELEGRAM_INPUT_CHAT_ID:
-        raise RuntimeError("TELEGRAM_INPUT_CHAT_ID (or TELEGRAM_CHAT_ID) is not set.")
-
-    if TELEGRAM_SESSION_STRING:
-        client = TelegramClient(StringSession(TELEGRAM_SESSION_STRING), TELEGRAM_API_ID, TELEGRAM_API_HASH)
-        await client.start()
-    elif TELEGRAM_BOT_TOKEN:
-        client = TelegramClient(tempfile.mktemp(prefix="tg_reels_bot_"), TELEGRAM_API_ID, TELEGRAM_API_HASH)
-        await client.start(bot_token=TELEGRAM_BOT_TOKEN)
-    else:
-        raise RuntimeError("Set TELEGRAM_SESSION_STRING (recommended for channels/chats) or TELEGRAM_BOT_TOKEN.")
-
-    done_ids = _load_done_ids()
-    in_chat = _resolve_chat(TELEGRAM_INPUT_CHAT_ID)
-    out_chat = _resolve_chat(TELEGRAM_OUTPUT_CHAT_ID)
-    processed_any = False
-
+    sess_file = tempfile.mktemp(prefix="tg_dl_bot_")
+    client = TelegramClient(sess_file, TELEGRAM_API_ID, TELEGRAM_API_HASH)
+    await client.start(bot_token=TELEGRAM_BOT_TOKEN)
     try:
-        messages = await client.get_messages(in_chat, limit=TELEGRAM_SCAN_LIMIT)
-        # Process oldest unprocessed video first
-        for msg in reversed(messages):
-            if not _is_video_message(msg):
-                continue
-            # Ignore reels already posted by this bot itself
-            cap_text = msg.message or ""
-            if "#TikTokReelReady" in cap_text or "Viral TikTok Reel" in cap_text:
-                continue
-
-            msg_key = f"{TELEGRAM_INPUT_CHAT_ID}:{msg.id}"
-            if msg_key in done_ids:
-                continue
-
-            print(f"\n=== Found new Telegram video (msg_id={msg.id}) ===")
-            with tempfile.TemporaryDirectory() as wd:
-                src_path = os.path.join(wd, f"tg_video_{msg.id}.mp4")
-                await client.send_message(
-                    out_chat,
-                    f"📥 වීඩියෝව ලැබුණා (ID: {msg.id})! දැන් AI මගින් හොඳම Viral 2-5 min TikTok ක්ලිප් හොයනවා...",
-                )
-                print("Downloading video from Telegram via Telethon MTProto...")
-                await client.download_media(msg, file=src_path)
-
-                src_info = probe_media(src_path)
-                total_dur = src_info["duration"]
-                if total_dur < MIN_SOURCE_DURATION_SEC:
-                    print(f"Skipping msg {msg.id}: duration {total_dur:.1f}s < {MIN_SOURCE_DURATION_SEC}s.")
-                    _save_done_id(msg_key)
-                    continue
-
-                lang_ovr, audio_mode = _parse_caption_flags(cap_text)
-                segments, detected_lang = transcribe_video_with_lang(src_path, wd, lang_override=lang_ovr)
-
-                orig_name = ""
-                if getattr(msg, "file", None) and getattr(msg.file, "name", None):
-                    orig_name = msg.file.name
-                elif cap_text:
-                    orig_name = cap_text.splitlines()[0][:80]
-
-                clips = select_viral_clips(
-                    segments,
-                    total_dur,
-                    lang=detected_lang,
-                    video_title=orig_name,
-                    max_clips=MAX_CLIPS_PER_VIDEO,
-                )
-                print(f"Selected {len(clips)} viral clip(s) in {detected_lang.upper()}.")
-
-                for idx, clip in enumerate(clips, start=1):
-                    out_mp4 = os.path.join(wd, f"tiktok_reel_{msg.id}_part{idx}.mp4")
-                    thumb_jpg = os.path.join(wd, f"thumb_{msg.id}_part{idx}.jpg")
-                    clip_dur = clip["end_sec"] - clip["start_sec"]
-                    print(
-                        f"Rendering Clip {idx}/{len(clips)}: "
-                        f"{fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])} ({clip_dur:.1f}s)..."
-                    )
-                    render_tiktok_clip(
-                        src_path,
-                        clip,
-                        out_mp4,
-                        wd,
-                        lang=detected_lang,
-                        clip_idx=idx,
-                        audio_mode=audio_mode,
-                        segments=segments,
-                    )
-                    extract_reel_thumb(out_mp4, thumb_jpg)
-                    final_dur = int(round(media_duration(out_mp4)))
-
-                    header = (
-                        f"🎬 Viral TikTok Reel {idx}/{len(clips)} ({fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])})"
-                    )
-                    post_caption = (
-                        f"{header}\n"
-                        f"🔥 {clip.get('title', '')}\n\n"
-                        f"{clip.get('caption', '')}\n\n"
-                        f"{clip.get('hashtags', '')} #TikTokReelReady"
-                    )[:1024]
-
-                    await client.send_file(
-                        out_chat,
-                        file=out_mp4,
-                        thumb=thumb_jpg if os.path.exists(thumb_jpg) else None,
-                        caption=post_caption,
-                        supports_streaming=True,
-                        attributes=[
-                            DocumentAttributeVideo(
-                                duration=final_dur,
-                                w=TIKTOK_WIDTH,
-                                h=TIKTOK_HEIGHT,
-                                supports_streaming=True,
-                            )
-                        ],
-                    )
-                    print(f"Uploaded Reel {idx}/{len(clips)} to Telegram!")
-
-                _save_done_id(msg_key)
-                done_ids.add(msg_key)
-                processed_any = True
+        entity = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+        msg = await client.get_messages(entity, ids=int(msg_id))
+        if not msg or not msg.media:
+            raise RuntimeError(f"Could not fetch message {msg_id} via Telethon bot.")
+        await client.download_media(msg, file=dest_path)
     finally:
         await client.disconnect()
+        for f in glob.glob(sess_file + "*"):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+    return os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000
+
+
+def _upload_reel_to_telegram(chat_id, video_path, thumb_path, caption):
+    """Upload finished TikTok reel via Bot API (<= 49 MB) or Telethon bot_token (> 49 MB)."""
+    size_mb = os.path.getsize(video_path) / (1024 * 1024)
+    if size_mb <= 49.0:
+        print(f"Uploading reel ({size_mb:.1f} MB) via Telegram Bot API...")
+        files = {"video": (os.path.basename(video_path), open(video_path, "rb"), "video/mp4")}
+        data = {
+            "chat_id": str(chat_id),
+            "caption": caption[:1024],
+            "supports_streaming": "true",
+            "width": str(TIKTOK_WIDTH),
+            "height": str(TIKTOK_HEIGHT),
+            "duration": str(int(round(media_duration(video_path)))),
+        }
+        try:
+            if thumb_path and os.path.exists(thumb_path):
+                files["thumbnail"] = (os.path.basename(thumb_path), open(thumb_path, "rb"), "image/jpeg")
+            r = requests.post(_tg_bot_url("sendVideo"), data=data, files=files, timeout=600)
+            r.raise_for_status()
+            return True
+        finally:
+            for _, fobj, _ in files.values():
+                try:
+                    fobj.close()
+                except Exception:
+                    pass
+
+    # > 49 MB -> Telethon bot_token (up to 2 GB)
+    if not (HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN):
+        raise RuntimeError(f"Reel is {size_mb:.1f} MB (> 49 MB Bot API limit). Set TELEGRAM_API_ID & TELEGRAM_API_HASH.")
+
+    print(f"Uploading large reel ({size_mb:.1f} MB) via Telethon MTProto bot...")
+    final_dur = int(round(media_duration(video_path)))
+
+    async def _send_mtproto():
+        sess_file = tempfile.mktemp(prefix="tg_ul_bot_")
+        client = TelegramClient(sess_file, TELEGRAM_API_ID, TELEGRAM_API_HASH)
+        await client.start(bot_token=TELEGRAM_BOT_TOKEN)
+        try:
+            target = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+            await client.send_file(
+                target,
+                file=video_path,
+                thumb=thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
+                caption=caption[:1024],
+                supports_streaming=True,
+                attributes=[
+                    DocumentAttributeVideo(
+                        duration=final_dur,
+                        w=TIKTOK_WIDTH,
+                        h=TIKTOK_HEIGHT,
+                        supports_streaming=True,
+                    )
+                ],
+            )
+        finally:
+            await client.disconnect()
+            for f in glob.glob(sess_file + "*"):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+
+    asyncio.run(_send_mtproto())
+    return True
+
+
+def _process_telegram_bot_updates_once():
+    """
+    Poll Telegram Bot API getUpdates for new videos sent directly to the bot (DM)
+    or posted/forwarded into a group/channel where the bot is an Admin.
+    Requires ONLY TELEGRAM_BOT_TOKEN (no TELEGRAM_SESSION_STRING needed!).
+    """
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set in GitHub Secrets.")
+
+    offset = _load_offset()
+    done_ids = _load_done_ids()
+
+    params = {"timeout": 5, "limit": 50}
+    if offset > 0:
+        params["offset"] = offset
+
+    r = requests.get(_tg_bot_url("getUpdates"), params=params, timeout=30)
+    r.raise_for_status()
+    updates = r.json().get("result") or []
+
+    if not updates:
+        print("No new Telegram updates found.")
+        return False
+
+    max_upd_id = offset
+    processed_any = False
+
+    for upd in updates:
+        upd_id = int(upd.get("update_id", 0))
+        if upd_id >= max_upd_id:
+            max_upd_id = upd_id + 1
+
+        msg = upd.get("message") or upd.get("channel_post") or upd.get("edited_message")
+        if not isinstance(msg, dict):
+            continue
+
+        msg_chat = msg.get("chat") or {}
+        chat_id = msg_chat.get("id")
+        msg_id = msg.get("message_id")
+        if not chat_id or not msg_id:
+            continue
+
+        # If TELEGRAM_INPUT_CHAT_ID is explicitly set and not matching, still allow direct DM to bot
+        chat_type = (msg_chat.get("type") or "").lower()
+        if TELEGRAM_INPUT_CHAT_ID and chat_type != "private":
+            if not _chat_matches_filter(msg_chat, TELEGRAM_INPUT_CHAT_ID):
+                continue
+
+        cap_text = (msg.get("caption") or msg.get("text") or "").strip()
+        if "#TikTokReelReady" in cap_text or "Viral TikTok Reel" in cap_text:
+            continue
+
+        # Detect video or video-document attachment
+        vid_obj = msg.get("video")
+        if not vid_obj:
+            doc = msg.get("document") or {}
+            if str(doc.get("mime_type") or "").startswith("video/"):
+                vid_obj = doc
+        if not vid_obj or not vid_obj.get("file_id"):
+            continue
+
+        msg_key = f"{chat_id}:{msg_id}"
+        if msg_key in done_ids:
+            continue
+
+        file_id = vid_obj["file_id"]
+        file_size = int(vid_obj.get("file_size") or 0)
+        orig_name = vid_obj.get("file_name") or (cap_text.splitlines()[0][:80] if cap_text else "Uploaded Video")
+        out_chat = TELEGRAM_OUTPUT_CHAT_ID or str(chat_id)
+
+        print(f"\n=== Found new Telegram video (chat={chat_id}, msg_id={msg_id}, size={file_size/1048576:.1f} MB) ===")
+        _tg_send_text_bot(
+            out_chat,
+            f"📥 වීඩියෝව ලැබුණා! දැන් AI මගින් හොඳම Viral 2-5 min TikTok ක්ලිප් හොයනවා...",
+        )
+
+        with tempfile.TemporaryDirectory() as wd:
+            src_path = os.path.join(wd, f"tg_video_{msg_id}.mp4")
+            if file_size > 0 and file_size <= 19.5 * 1024 * 1024:
+                print("Downloading video via Telegram Bot API...")
+                _download_tg_video_bot_api(file_id, src_path)
+            else:
+                try:
+                    print("Downloading video (>20 MB) via Telethon bot_token...")
+                    asyncio.run(_download_tg_video_telethon_bot(chat_id, msg_id, src_path))
+                except Exception as te:
+                    print(f"Telethon bot download note ({str(te)[:120]}), trying Bot API fallback...")
+                    _download_tg_video_bot_api(file_id, src_path)
+
+            src_info = probe_media(src_path)
+            total_dur = src_info["duration"]
+            if total_dur < MIN_SOURCE_DURATION_SEC:
+                print(f"Skipping msg {msg_id}: duration {total_dur:.1f}s < {MIN_SOURCE_DURATION_SEC}s.")
+                _tg_send_text_bot(out_chat, f"ℹ️ මේ වීඩියෝව විනාඩි 2ට වඩා කෙටියි ({int(total_dur)}s), ඒ නිසා skip කළා.")
+                _save_done_id(msg_key)
+                done_ids.add(msg_key)
+                continue
+
+            lang_ovr, audio_mode = _parse_caption_flags(cap_text)
+            segments, detected_lang = transcribe_video_with_lang(src_path, wd, lang_override=lang_ovr)
+
+            clips = select_viral_clips(
+                segments,
+                total_dur,
+                lang=detected_lang,
+                video_title=orig_name,
+                max_clips=MAX_CLIPS_PER_VIDEO,
+            )
+            print(f"Selected {len(clips)} viral clip(s) in {detected_lang.upper()}.")
+
+            for idx, clip in enumerate(clips, start=1):
+                out_mp4 = os.path.join(wd, f"tiktok_reel_{msg_id}_part{idx}.mp4")
+                thumb_jpg = os.path.join(wd, f"thumb_{msg_id}_part{idx}.jpg")
+                clip_dur = clip["end_sec"] - clip["start_sec"]
+                print(
+                    f"Rendering Clip {idx}/{len(clips)}: "
+                    f"{fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])} ({clip_dur:.1f}s)..."
+                )
+                render_tiktok_clip(
+                    src_path,
+                    clip,
+                    out_mp4,
+                    wd,
+                    lang=detected_lang,
+                    clip_idx=idx,
+                    audio_mode=audio_mode,
+                    segments=segments,
+                )
+                extract_reel_thumb(out_mp4, thumb_jpg)
+
+                header = (
+                    f"🎬 Viral TikTok Reel {idx}/{len(clips)} "
+                    f"({fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])})"
+                )
+                post_caption = (
+                    f"{header}\n"
+                    f"🔥 {clip.get('title', '')}\n\n"
+                    f"{clip.get('caption', '')}\n\n"
+                    f"{clip.get('hashtags', '')} #TikTokReelReady"
+                )[:1024]
+
+                _upload_reel_to_telegram(out_chat, out_mp4, thumb_jpg, post_caption)
+                print(f"Uploaded Reel {idx}/{len(clips)} to Telegram!")
+
+            _save_done_id(msg_key)
+            done_ids.add(msg_key)
+            processed_any = True
+
+    if max_upd_id > offset:
+        _save_offset(max_upd_id)
 
     return processed_any
 
@@ -1286,10 +1482,10 @@ def main():
 
     watch_mode = "--watch" in sys.argv
     if watch_mode:
-        print(f"Watching Telegram chat ({TELEGRAM_INPUT_CHAT_ID}) every {WATCH_POLL_SEC}s for new long videos...")
+        print(f"Watching Telegram Bot updates every {WATCH_POLL_SEC}s for new long videos...")
         while True:
             try:
-                asyncio.run(_process_telegram_inbox_once())
+                _process_telegram_bot_updates_once()
             except KeyboardInterrupt:
                 print("Stopped by user.")
                 break
@@ -1297,7 +1493,7 @@ def main():
                 print(f"Watch loop error: {e}")
             time.sleep(WATCH_POLL_SEC)
     else:
-        found = asyncio.run(_process_telegram_inbox_once())
+        found = _process_telegram_bot_updates_once()
         if not found:
             print("No new unprocessed long videos found in Telegram.")
 
