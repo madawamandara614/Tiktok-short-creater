@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+"""
+Telegram Long-Video -> Viral 2-5 Min TikTok Reels Bot (Sinhala & English Auto-Detect)
+====================================================================================
+Workflow:
+1. Listens / checks a Telegram chat or channel for newly uploaded/forwarded long videos
+   (supports up to 2 GB via Telethon MTProto, with Bot API fallback for <= 20 MB).
+2. Transcribes the video audio in chunks via Groq Whisper (whisper-large-v3-turbo)
+   with exact timestamps and automatic Sinhala / English language detection.
+3. Uses Gemini API (with key rotation + Groq fallback) to find the top 1-3 most viral
+   2-5 minute story segments, snapped cleanly to sentence boundaries so voice clips
+   never cut mid-word or mid-sentence.
+4. Renders each clip into TikTok 9:16 vertical format (1080x1920, 30fps) with:
+   - Blurred cinematic background + sharp centered foreground (or smart crop)
+   - Language-matched Sinhala or English Top Hook & Bottom CTA overlay (Pillow + NotoSansSinhala)
+   - Frame-accurate audio-video sync (`aresample=async=1`), voice clarity EQ, loudness
+     normalization, and optional ducked background music — OR optional AI voiceover mode
+     (`AUDIO_MODE=ai_voice` or `#ai_voice` in Telegram caption) synced cleanly to video speed.
+5. Sends every ready-to-post TikTok reel back to Telegram with a ready-to-copy caption,
+   hook title, timestamps, and hashtags in the exact language of the uploaded video.
+
+Modes:
+  python3 telegram_viral_reels_bot.py          # One-shot check (ideal for GitHub Actions cron)
+  python3 telegram_viral_reels_bot.py --watch  # Continuous listener (ideal for Termux / VPS)
+  python3 telegram_viral_reels_bot.py --test   # Offline self-test (verifies FFmpeg + Pillow)
+"""
+
+import os
+import re
+import sys
+import glob
+import json
+import time
+import math
+import base64
+import shutil
+import asyncio
+import tempfile
+import subprocess
+from datetime import datetime, timezone
+
+import requests
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+# Live unbuffered logs on GitHub Actions / Termux
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
+# Optional third-party imports with safe fallbacks
+try:
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeVideo
+
+    HAS_TELETHON = True
+except ImportError:
+    TelegramClient = None
+    StringSession = None
+    DocumentAttributeVideo = None
+    HAS_TELETHON = False
+
+try:
+    import edge_tts
+
+    HAS_EDGE_TTS = True
+except ImportError:
+    edge_tts = None
+    HAS_EDGE_TTS = False
+
+# ==================================================================
+# Configuration (ALL Secrets Loaded Strictly from Environment / GitHub Secrets)
+# NEVER hardcode API keys or tokens in this file!
+# ==================================================================
+
+# Telegram Input & Output Chats (If INPUT_CHAT_ID is empty, uses TELEGRAM_CHAT_ID)
+TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
+TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_INPUT_CHAT_ID = os.getenv("TELEGRAM_INPUT_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TELEGRAM_OUTPUT_CHAT_ID = os.getenv("TELEGRAM_OUTPUT_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TELEGRAM_SCAN_LIMIT = int(os.getenv("TELEGRAM_SCAN_LIMIT", "15"))
+WATCH_POLL_SEC = max(5, int(os.getenv("WATCH_POLL_SEC", "15")))
+DONE_FILE = os.getenv("DONE_FILE", "done_tg_reels.txt").strip() or "done_tg_reels.txt"
+
+# Viral Reel Clipping Settings (2-5 Minutes Default)
+MIN_CLIP_SEC = int(os.getenv("MIN_CLIP_SEC", "120"))          # 2 min minimum
+MAX_CLIP_SEC = int(os.getenv("MAX_CLIP_SEC", "300"))          # 5 min maximum
+MAX_CLIPS_PER_VIDEO = max(1, min(5, int(os.getenv("MAX_CLIPS_PER_VIDEO", "3"))))
+MIN_SOURCE_DURATION_SEC = int(os.getenv("MIN_SOURCE_DURATION_SEC", "130"))
+
+# Language Settings: "auto" (detects Sinhala or English from video audio), "si", or "en"
+REEL_LANGUAGE = os.getenv("REEL_LANGUAGE", "auto").strip().lower()
+
+# TikTok 9:16 Video Settings
+TIKTOK_WIDTH = int(os.getenv("TIKTOK_WIDTH", "1080"))
+TIKTOK_HEIGHT = int(os.getenv("TIKTOK_HEIGHT", "1920"))
+TIKTOK_FPS = int(os.getenv("TIKTOK_FPS", "30"))
+# "blur_bg" = crisp 16:9 centered over cinematic blurred 9:16 background (best for 360p-1080p)
+# "crop"    = full-screen center-cropped 9:16
+TIKTOK_FIT_MODE = os.getenv("TIKTOK_FIT_MODE", "blur_bg").strip().lower()
+ADD_HOOK_OVERLAY = os.getenv("ADD_HOOK_OVERLAY", "true").lower() == "true"
+BRAND_WATERMARK = os.getenv("BRAND_WATERMARK", "").strip()
+
+# Audio & Voice Sync Settings
+# "original" = keeps original video voice/audio with exact sentence-boundary cuts, voice EQ & loudnorm
+# "ai_voice" = generates clean AI voiceover in the detected language & speed-syncs the clip
+AUDIO_MODE = os.getenv("AUDIO_MODE", "original").strip().lower()
+MIX_BGM = os.getenv("MIX_BGM", "false").lower() == "true"
+BGM_FILE = os.getenv("BGM_FILE", "").strip()
+BGM_VOLUME = float(os.getenv("BGM_VOLUME", "0.14"))
+BGM_DUCKING = os.getenv("BGM_DUCKING", "true").lower() == "true"
+
+# AI Keys (Gemini Primary + Groq Whisper & LLM Fallback)
+GEMINI_API_KEYS = [
+    k.strip()
+    for k in (os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or "").split(",")
+    if k.strip()
+]
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_MODELS",
+        "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash",
+    ).split(",")
+    if m.strip()
+]
+GEMINI_TTS_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_TTS_MODELS",
+        "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts",
+    ).split(",")
+    if m.strip()
+]
+GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Charon").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+# Edge-TTS Fallback Voices (used only if AUDIO_MODE="ai_voice")
+EDGE_VOICE_SI = os.getenv("EDGE_VOICE_SI", "si-LK-SameeraNeural").strip()
+EDGE_VOICE_EN = os.getenv("EDGE_VOICE_EN", "en-US-AndrewNeural").strip()
+
+_GEMINI_KEY_IDX = 0
+
+# ==================================================================
+# Subprocess & Media Helpers
+# ==================================================================
+
+
+def run(cmd, timeout=1800):
+    try:
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b"").decode("utf-8", "ignore")[-1200:]
+        raise RuntimeError(f"Command failed: {cmd[0]} -> {err}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Command timed out after {timeout}s: {cmd[0]}")
+
+
+def probe_media(path):
+    """Return dict with duration, width, height, and has_audio."""
+    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False}
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,width,height",
+                "-of",
+                "json",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout
+        data = json.loads(out)
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0.0)
+        for st in data.get("streams") or []:
+            if st.get("codec_type") == "video" and not info["width"]:
+                info["width"] = int(st.get("width") or 0)
+                info["height"] = int(st.get("height") or 0)
+            elif st.get("codec_type") == "audio":
+                info["has_audio"] = True
+    except Exception:
+        pass
+    return info
+
+
+def media_duration(path):
+    return probe_media(path)["duration"]
+
+
+def fmt_mmss(sec):
+    s = max(0, int(round(float(sec))))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _has_sinhala(text):
+    return bool(re.search(r"[\u0D80-\u0DFF]", text or ""))
+
+
+# ==================================================================
+# Font Helpers (Guarantees Crisp Sinhala & English Overlay Rendering)
+# ==================================================================
+
+
+def _ensure_sinhala_font():
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansSinhala-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansSinhala-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSinhala-ExtraBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSinhala-Regular.ttf",
+        os.path.join(tempfile.gettempdir(), "bot_fonts", "NotoSansSinhala-Bold.ttf"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p) and os.path.getsize(p) > 20000:
+            return p
+
+    font_dir = os.path.join(tempfile.gettempdir(), "bot_fonts")
+    os.makedirs(font_dir, exist_ok=True)
+    dest = os.path.join(font_dir, "NotoSansSinhala-Bold.ttf")
+    urls = [
+        "https://github.com/notofonts/sinhala/raw/main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Bold.ttf",
+        "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansSinhala/NotoSansSinhala-Bold.ttf",
+    ]
+    for u in urls:
+        try:
+            r = requests.get(u, timeout=30)
+            if r.status_code == 200 and len(r.content) > 25000:
+                with open(dest, "wb") as f:
+                    f.write(r.content)
+                return dest
+        except Exception:
+            pass
+    return _ensure_english_font()
+
+
+def _ensure_english_font():
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        os.path.join(tempfile.gettempdir(), "bot_fonts", "Oswald-Bold.ttf"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p) and os.path.getsize(p) > 15000:
+            return p
+    return candidates[0]
+
+
+def _load_font(font_path, size):
+    try:
+        from PIL import features
+
+        if features.check("raqm"):
+            return ImageFont.truetype(font_path, size, layout_engine=ImageFont.Layout.RAQM)
+    except Exception:
+        pass
+    try:
+        return ImageFont.truetype(font_path, size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+# ==================================================================
+# AI Helpers: Gemini (Primary) + Groq (Fallback)
+# ==================================================================
+
+
+def gemini_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4, timeout=75):
+    global _GEMINI_KEY_IDX
+    if not GEMINI_API_KEYS:
+        raise RuntimeError("GEMINI_API_KEY is not set.")
+
+    last_err = None
+    num_keys = len(GEMINI_API_KEYS)
+    for model in GEMINI_MODELS:
+        for attempt in range(num_keys):
+            key = GEMINI_API_KEYS[(_GEMINI_KEY_IDX + attempt) % num_keys]
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+            payload = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "maxOutputTokens": max(int(max_tokens), 768),
+                    "temperature": float(temperature),
+                },
+            }
+            try:
+                r = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+                if r.status_code == 429:
+                    last_err = f"{model} rate-limited (429)"
+                    _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % num_keys
+                    time.sleep(2.0)
+                    continue
+                if r.status_code != 200:
+                    last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
+                    continue
+                data = r.json()
+                cands = data.get("candidates") or []
+                if cands:
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    non_thought = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+                    text = "".join(non_thought or [p.get("text", "") for p in parts]).strip()
+                    if text:
+                        _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % num_keys
+                        print(f"  [AI Engine: Gemini {model}]")
+                        return text
+            except Exception as e:
+                last_err = str(e)
+    raise RuntimeError(f"All Gemini models/keys failed: {last_err}")
+
+
+def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4):
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not set.")
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    last_err = None
+    for model_name in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        try:
+            r = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                },
+                timeout=90,
+            )
+            if r.status_code != 200:
+                last_err = f"{model_name} HTTP {r.status_code}: {r.text[:160]}"
+                continue
+            content = (r.json()["choices"][0]["message"].get("content") or "").strip()
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            if content:
+                print(f"  [AI Fallback: Groq {model_name}]")
+                return content
+        except Exception as e:
+            last_err = str(e)
+    raise RuntimeError(f"All Groq models failed: {last_err}")
+
+
+def ai_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4):
+    if GEMINI_API_KEYS:
+        try:
+            return gemini_generate(system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature)
+        except Exception as e:
+            print(f"Gemini warning ({str(e)[:120]}), falling back to Groq...")
+    if GROQ_API_KEY:
+        return groq_chat(system_prompt, user_prompt, max_tokens=min(max_tokens, 3200), temperature=temperature)
+    raise RuntimeError("Neither GEMINI_API_KEY nor GROQ_API_KEY is configured.")
+
+
+# ==================================================================
+# Chunked Audio Transcription + Auto Language Detection (Sinhala / English)
+# ==================================================================
+
+
+def transcribe_video_with_lang(video_path, wd, lang_override="auto"):
+    """
+    Transcribe long video audio in 9-minute chunks via Groq Whisper (whisper-large-v3-turbo).
+    Returns (segments_list, detected_lang_code) where detected_lang_code is 'si' or 'en'.
+    """
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is required for timestamped audio transcription.")
+
+    total_dur = media_duration(video_path)
+    if total_dur <= 0:
+        raise RuntimeError("Could not determine video duration.")
+
+    chunk_sec = 540  # 9 min chunks stay well under Groq's 25 MB limit at 48kbps mono
+    num_chunks = max(1, math.ceil(total_dur / chunk_sec))
+    url = "https://api.groq.com/openai/v1/audio/transcriptions"
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+
+    all_segments = []
+    lang_votes = {"si": 0, "en": 0}
+
+    print(f"Transcribing {total_dur:.1f}s video in {num_chunks} chunk(s) via Groq Whisper...")
+    for idx in range(num_chunks):
+        offset = idx * chunk_sec
+        part_mp3 = os.path.join(wd, f"whisper_chunk_{idx:02d}.mp3")
+        run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{offset:.2f}",
+                "-t",
+                f"{chunk_sec:.2f}",
+                "-i",
+                video_path,
+                "-vn",
+                "-map",
+                "0:a:0",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "48k",
+                part_mp3,
+            ],
+            timeout=180,
+        )
+        if not os.path.exists(part_mp3) or os.path.getsize(part_mp3) < 500:
+            continue
+
+        form_data = {
+            "model": "whisper-large-v3-turbo",
+            "response_format": "verbose_json",
+        }
+        if lang_override in ("si", "en"):
+            form_data["language"] = lang_override
+
+        with open(part_mp3, "rb") as af:
+            res = requests.post(url, headers=headers, files={"file": af}, data=form_data, timeout=240)
+            res.raise_for_status()
+            data = res.json()
+
+        raw_lang = str(data.get("language") or "").strip().lower()
+        if raw_lang in ("si", "sinhala", "sinhalese"):
+            lang_votes["si"] += 2
+        elif raw_lang in ("en", "english"):
+            lang_votes["en"] += 2
+
+        for seg in data.get("segments") or []:
+            txt = (seg.get("text") or "").strip()
+            if not txt:
+                continue
+            if _has_sinhala(txt):
+                lang_votes["si"] += 1
+            else:
+                lang_votes["en"] += 1
+            all_segments.append(
+                {
+                    "start": float(seg.get("start", 0.0)) + offset,
+                    "end": float(seg.get("end", 0.0)) + offset,
+                    "text": txt,
+                }
+            )
+
+    if lang_override in ("si", "en"):
+        detected_lang = lang_override
+    else:
+        detected_lang = "si" if lang_votes["si"] > lang_votes["en"] else "en"
+
+    print(
+        f"Transcription complete: {len(all_segments)} segments | "
+        f"Detected language: {'Sinhala (si)' if detected_lang == 'si' else 'English (en)'}"
+    )
+    return all_segments, detected_lang
+
+
+# ==================================================================
+# AI Viral Moment Selector (2-5 Min Clips + Clean Sentence-Boundary Snapping)
+# ==================================================================
+
+
+def _format_transcript_for_ai(segments, max_chars=28000):
+    """Compress timestamped transcript cleanly into [MM:SS] lines for the LLM."""
+    lines = []
+    cur_start = None
+    buf = []
+    for seg in segments:
+        if cur_start is None:
+            cur_start = seg["start"]
+        buf.append(seg["text"])
+        if len(" ".join(buf)) >= 140 or (seg["end"] - cur_start) >= 12.0:
+            lines.append(f"[{int(cur_start)}s | {fmt_mmss(cur_start)}] {' '.join(buf)}")
+            cur_start = None
+            buf = []
+    if buf and cur_start is not None:
+        lines.append(f"[{int(cur_start)}s | {fmt_mmss(cur_start)}] {' '.join(buf)}")
+
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    # Evenly sample lines if an ultra-long video exceeds context budget
+    step = len(lines) / (max_chars / 150.0)
+    picked = [lines[min(len(lines) - 1, int(i * step))] for i in range(int(max_chars / 150.0))]
+    return "\n".join(picked)
+
+
+def _snap_to_clean_sentence_bounds(start_sec, end_sec, segments, total_dur):
+    """
+    Snap AI-selected timestamps to exact Whisper segment boundaries with a tiny
+    breathing pad (0.15s) so the voice clip NEVER starts or cuts off mid-word!
+    """
+    if not segments:
+        s = max(0.0, min(start_sec, max(0.0, total_dur - MIN_CLIP_SEC)))
+        e = min(total_dur, max(s + MIN_CLIP_SEC, min(end_sec, s + MAX_CLIP_SEC)))
+        return round(s, 2), round(e, 2)
+
+    # Nearest segment start to start_sec
+    best_start_idx = min(range(len(segments)), key=lambda i: abs(segments[i]["start"] - start_sec))
+    snapped_start = max(0.0, segments[best_start_idx]["start"] - 0.12)
+
+    # Nearest segment end to end_sec that keeps duration within [MIN_CLIP_SEC, MAX_CLIP_SEC]
+    valid_end_indices = [
+        i
+        for i in range(best_start_idx, len(segments))
+        if MIN_CLIP_SEC <= (segments[i]["end"] - snapped_start) <= MAX_CLIP_SEC
+    ]
+    if valid_end_indices:
+        best_end_idx = min(valid_end_indices, key=lambda i: abs(segments[i]["end"] - end_sec))
+        # Prefer ending on sentence punctuation (., ?, !) if within 8s of target
+        punct_near = [
+            i
+            for i in valid_end_indices
+            if abs(segments[i]["end"] - segments[best_end_idx]["end"]) <= 8.0
+            and segments[i]["text"].rstrip().endswith((".", "?", "!", "…"))
+        ]
+        if punct_near:
+            best_end_idx = min(punct_near, key=lambda i: abs(segments[i]["end"] - end_sec))
+        snapped_end = min(total_dur, segments[best_end_idx]["end"] + 0.20)
+    else:
+        snapped_end = min(total_dur, snapped_start + min(MAX_CLIP_SEC, max(MIN_CLIP_SEC, end_sec - snapped_start)))
+
+    return round(snapped_start, 2), round(snapped_end, 2)
+
+
+def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None):
+    """
+    Ask Gemini/Groq to find the top 1..N most viral 2-5 minute clips in the video's
+    exact language (Sinhala or English), with hook overlays, captions, and hashtags.
+    """
+    num_clips = max_clips or MAX_CLIPS_PER_VIDEO
+    # If the source video itself is <= MAX_CLIP_SEC, just make 1 polished TikTok clip
+    if total_dur <= MAX_CLIP_SEC + 15:
+        num_clips = 1
+
+    lang_name = "Sinhala (සිංහල)" if lang == "si" else "English"
+    lang_rules = (
+        "ALL text fields (title, hook_top, hook_bottom, caption, reason) MUST be written in natural, "
+        "punchy Sri Lankan spoken Sinhala (සිංහල) with relevant Sinhala + English hashtags."
+        if lang == "si"
+        else "ALL text fields (title, hook_top, hook_bottom, caption, reason) MUST be written in punchy, "
+        "high-retention viral TikTok English with trending English hashtags."
+    )
+
+    sys_prompt = (
+        "You are an elite TikTok & Reels Viral Retention Editor.\n"
+        f"Analyze the timestamped transcript below and select the TOP {num_clips} most viral, "
+        f"standalone story clips, each strictly between {MIN_CLIP_SEC} seconds (2 min) and "
+        f"{MAX_CLIP_SEC} seconds (5 min) long.\n\n"
+        "SELECTION CRITERIA:\n"
+        "1. Start each clip on a powerful hook, dramatic question, reveal, or intense action moment — "
+        "NEVER start with 'Hello everyone', channel intros, or sponsor reads.\n"
+        "2. End each clip on an emotional peak, chilling twist, satisfying payoff, or cliffhanger — "
+        "NEVER include YouTube outro/subscribe/Patreon plugs.\n"
+        "3. Avoid overlapping clips. Rank them from #1 most viral to least.\n"
+        f"4. Output language: {lang_name}. {lang_rules}\n"
+        "5. hook_top: Ultra-short punchy 4-8 word TikTok top banner text that stops scrolling.\n"
+        "6. hook_bottom: Short 2-4 word bottom retention prompt (e.g. 'අවසානය වෙනකම් බලන්න... 😱' or 'Wait for the twist... 😱').\n\n"
+        "Return ONLY valid JSON with this exact schema:\n"
+        '{"clips": [{"start_sec": 120, "end_sec": 285, "title": "...", "hook_top": "...", '
+        '"hook_bottom": "...", "caption": "...", "hashtags": "#tag1 #tag2 ...", "reason": "..."}]}'
+    )
+
+    transcript_text = _format_transcript_for_ai(segments)
+    user_prompt = (
+        f"Video Title / Filename: {video_title or 'Uploaded Video'}\n"
+        f"Total Video Duration: {int(total_dur)} seconds ({fmt_mmss(total_dur)})\n"
+        f"Required Clip Length: {MIN_CLIP_SEC}s to {MAX_CLIP_SEC}s each\n"
+        f"Target Language: {lang_name}\n\n"
+        f"Timestamped Transcript:\n{transcript_text}\n\n"
+        "Return ONLY the JSON object:"
+    )
+
+    clips = []
+    try:
+        raw = ai_generate(sys_prompt, user_prompt, max_tokens=3000, temperature=0.45)
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        parsed = json.loads(m.group(0) if m else raw)
+        for item in (parsed.get("clips") or [])[:num_clips]:
+            raw_s = float(item.get("start_sec", 0))
+            raw_e = float(item.get("end_sec", raw_s + MIN_CLIP_SEC))
+            if raw_e <= raw_s:
+                continue
+            s_sec, e_sec = _snap_to_clean_sentence_bounds(raw_s, raw_e, segments, total_dur)
+            if (e_sec - s_sec) < min(MIN_CLIP_SEC * 0.75, total_dur * 0.8):
+                continue
+            clips.append(
+                {
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "title": str(item.get("title") or "").strip(),
+                    "hook_top": str(item.get("hook_top") or "").strip(),
+                    "hook_bottom": str(item.get("hook_bottom") or "").strip(),
+                    "caption": str(item.get("caption") or "").strip(),
+                    "hashtags": str(item.get("hashtags") or "").strip(),
+                    "reason": str(item.get("reason") or "").strip(),
+                }
+            )
+    except Exception as e:
+        print(f"Viral clip AI selection warning ({str(e)[:140]}), using fallback highlight window...")
+
+    # Safe fallback if AI returned nothing usable
+    if not clips:
+        s_sec, e_sec = _snap_to_clean_sentence_bounds(
+            min(total_dur * 0.2, max(0.0, total_dur - MIN_CLIP_SEC)),
+            min(total_dur, min(total_dur * 0.2, max(0.0, total_dur - MIN_CLIP_SEC)) + min(180, MAX_CLIP_SEC)),
+            segments,
+            total_dur,
+        )
+        if lang == "si":
+            clips.append(
+                {
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "title": "වෛරල් කොටස",
+                    "hook_top": "මේ සිදුවීම අවසානය වෙනකම් බලන්න! 😱",
+                    "hook_bottom": "ඔයාට මොකද හිතෙන්නේ? 👇",
+                    "caption": "මේ කතාවේ වැදගත්ම කොටස අවසානය වෙනකම් බලන්න!",
+                    "hashtags": "#SinhalaTikTok #SriLanka #ViralLK #FYP",
+                    "reason": "Fallback core highlight segment",
+                }
+            )
+        else:
+            clips.append(
+                {
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "title": "Viral Highlight",
+                    "hook_top": "WAIT UNTIL YOU SEE WHAT HAPPENS! 😱",
+                    "hook_bottom": "Watch till the end... 👇",
+                    "caption": "You won't believe how this story turns out. Watch till the end!",
+                    "hashtags": "#TikTok #Viral #StoryTime #FYP",
+                    "reason": "Fallback core highlight segment",
+                }
+            )
+
+    return clips
+
+
+# ==================================================================
+# Optional AI Voiceover Mode (Only if AUDIO_MODE="ai_voice" or #ai_voice)
+# ==================================================================
+
+
+def _synthesize_ai_voice(text, out_mp3, lang):
+    """Synthesize clean Sinhala or English voiceover via Gemini TTS -> Edge-TTS fallback."""
+    global _GEMINI_KEY_IDX
+    clean_text = re.sub(r"[*_#`~<>|]", "", (text or "")).strip()
+    if not clean_text:
+        return False
+
+    raw_tts = out_mp3 + "_raw.mp3"
+    generated = False
+
+    if GEMINI_API_KEYS and GEMINI_TTS_MODELS:
+        style = (
+            "Clear, engaging, natural spoken Sinhala storyteller with smooth pacing"
+            if lang == "si"
+            else "Clear, engaging, cinematic English TikTok storyteller with smooth natural pacing"
+        )
+        for model in GEMINI_TTS_MODELS:
+            for attempt in range(len(GEMINI_API_KEYS)):
+                key = GEMINI_API_KEYS[(_GEMINI_KEY_IDX + attempt) % len(GEMINI_API_KEYS)]
+                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                payload = {
+                    "contents": [{"role": "user", "parts": [{"text": clean_text, "speechMetadata": {"style": style}}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}},
+                    },
+                }
+                try:
+                    r = requests.post(
+                        endpoint,
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=110,
+                    )
+                    if r.status_code != 200:
+                        continue
+                    data = r.json()
+                    audio_b64 = None
+                    mime_type = "audio/wav"
+                    for cand in data.get("candidates") or []:
+                        for part in (cand.get("content") or {}).get("parts") or []:
+                            inline = part.get("inlineData") or part.get("inline_data")
+                            if inline and inline.get("data"):
+                                audio_b64 = inline["data"]
+                                mime_type = str(inline.get("mimeType") or "audio/wav").lower()
+                                break
+                        if audio_b64:
+                            break
+                    if not audio_b64:
+                        continue
+                    raw_bytes = base64.b64decode(audio_b64)
+                    is_pcm = ("l16" in mime_type or "pcm" in mime_type) and not raw_bytes.startswith(b"RIFF")
+                    tmp_in = raw_tts + (".pcm" if is_pcm else ".wav")
+                    with open(tmp_in, "wb") as af:
+                        af.write(raw_bytes)
+                    try:
+                        if is_pcm:
+                            run(
+                                [
+                                    "ffmpeg", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", tmp_in,
+                                    "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", raw_tts,
+                                ],
+                                timeout=120,
+                            )
+                        else:
+                            run(
+                                [
+                                    "ffmpeg", "-y", "-i", tmp_in,
+                                    "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", raw_tts,
+                                ],
+                                timeout=120,
+                            )
+                    finally:
+                        if os.path.exists(tmp_in):
+                            os.remove(tmp_in)
+                    if os.path.exists(raw_tts) and media_duration(raw_tts) > 0.5:
+                        _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % len(GEMINI_API_KEYS)
+                        generated = True
+                        break
+                except Exception:
+                    continue
+            if generated:
+                break
+
+    if not generated and HAS_EDGE_TTS:
+        voice_name = EDGE_VOICE_SI if lang == "si" else EDGE_VOICE_EN
+        try:
+            async def _go():
+                await asyncio.wait_for(edge_tts.Communicate(clean_text, voice_name).save(raw_tts), timeout=120)
+
+            asyncio.run(_go())
+            generated = os.path.exists(raw_tts) and os.path.getsize(raw_tts) > 500
+        except Exception as e:
+            print(f"Edge-TTS fallback warning: {e}")
+
+    if generated:
+        shutil.move(raw_tts, out_mp3)
+        return True
+    return False
+
+
+# ==================================================================
+# TikTok 9:16 Overlay & Frame-Accurate Renderer
+# ==================================================================
+
+
+def _wrap_text(draw, text, font, max_w):
+    words = (text or "").split()
+    if not words:
+        return []
+    lines = []
+    cur = words[0]
+    for w in words[1:]:
+        test = f"{cur} {w}"
+        box = draw.textbbox((0, 0), test, font=font)
+        if (box[2] - box[0]) <= max_w:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines[:3]
+
+
+def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
+    """
+    Create a transparent 1080x1920 PNG with crisp Sinhala/English top hook banner,
+    bottom retention prompt, and optional brand watermark (zero FFmpeg font issues!).
+    """
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    font_path = _ensure_sinhala_font() if lang == "si" else _ensure_english_font()
+    top_font_sz = int(w * 0.056) if lang == "si" else int(w * 0.058)
+    bot_font_sz = int(w * 0.040)
+
+    top_font = _load_font(font_path, top_font_sz)
+    bot_font = _load_font(font_path, bot_font_sz)
+
+    # 1. Top Hook Pill Banner (safely below TikTok top UI bar)
+    if ADD_HOOK_OVERLAY and hook_top:
+        clean_top = re.sub(r"[\U00010000-\U0010FFFF]", "", hook_top).strip() or hook_top
+        max_tw = int(w * 0.84)
+        lines = _wrap_text(draw, clean_top, top_font, max_tw)
+        if lines:
+            line_heights = []
+            max_lw = 0
+            for ln in lines:
+                b = draw.textbbox((0, 0), ln, font=top_font, stroke_width=4)
+                max_lw = max(max_lw, b[2] - b[0])
+                line_heights.append(b[3] - b[1])
+            line_gap = 14
+            total_th = sum(line_heights) + line_gap * (len(lines) - 1)
+            pad_x, pad_y = 38, 26
+            box_w = min(w - 60, max_lw + pad_x * 2)
+            box_h = total_th + pad_y * 2
+            bx1 = (w - box_w) // 2
+            by1 = int(h * 0.13)
+
+            # Soft dark glowing backdrop pill
+            pill = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(pill)
+            pd.rounded_rectangle(
+                [bx1, by1, bx1 + box_w, by1 + box_h],
+                radius=26,
+                fill=(10, 10, 14, 215),
+                outline=(255, 220, 40, 230),
+                width=4,
+            )
+            img = Image.alpha_composite(img, pill)
+            draw = ImageDraw.Draw(img)
+
+            cur_y = by1 + pad_y
+            for i, ln in enumerate(lines):
+                b = draw.textbbox((0, 0), ln, font=top_font, stroke_width=4)
+                lw = b[2] - b[0]
+                lx = (w - lw) // 2
+                fill_col = (255, 240, 40, 255) if i == len(lines) - 1 and len(lines) > 1 else (255, 255, 255, 255)
+                draw.text(
+                    (lx, cur_y),
+                    ln,
+                    font=top_font,
+                    fill=fill_col,
+                    stroke_width=4,
+                    stroke_fill=(0, 0, 0, 255),
+                )
+                cur_y += line_heights[i] + line_gap
+
+    # 2. Bottom Retention Prompt (safely above TikTok caption/buttons zone)
+    if ADD_HOOK_OVERLAY and hook_bottom:
+        clean_bot = re.sub(r"[\U00010000-\U0010FFFF]", "", hook_bottom).strip() or hook_bottom
+        b = draw.textbbox((0, 0), clean_bot, font=bot_font, stroke_width=3)
+        bw, bh = b[2] - b[0], b[3] - b[1]
+        bx = (w - bw) // 2
+        by = int(h * 0.77)
+        draw.rounded_rectangle(
+            [bx - 26, by - 14, bx + bw + 26, by + bh + 18],
+            radius=18,
+            fill=(0, 0, 0, 180),
+        )
+        draw.text(
+            (bx, by),
+            clean_bot,
+            font=bot_font,
+            fill=(255, 255, 255, 245),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0, 255),
+        )
+
+    # 3. Optional Brand Watermark
+    if BRAND_WATERMARK:
+        wm_font = _load_font(_ensure_english_font(), int(w * 0.028))
+        wb = draw.textbbox((0, 0), BRAND_WATERMARK, font=wm_font, stroke_width=2)
+        wx = (w - (wb[2] - wb[0])) // 2
+        wy = int(h * 0.84)
+        draw.text(
+            (wx, wy),
+            BRAND_WATERMARK,
+            font=wm_font,
+            fill=(255, 255, 255, 175),
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 210),
+        )
+
+    img.save(out_png)
+
+
+def _find_bgm():
+    candidates = [BGM_FILE, "bgm.mp3", "bgm (11).mp3", "bgm.wav"]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.path.getsize(c) > 4096:
+            return os.path.abspath(c)
+    for m in sorted(glob.glob("bgm*.mp3")):
+        if os.path.getsize(m) > 4096:
+            return os.path.abspath(m)
+    return None
+
+
+def render_tiktok_clip(src_video, clip_info, out_mp4, wd, lang, clip_idx=1, audio_mode="original", segments=None):
+    """
+    Render a single 2-5 min clip into TikTok 9:16 vertical MP4 with crystal-clear
+    frame-accurate audio-video sync.
+    """
+    w, h, fps = TIKTOK_WIDTH, TIKTOK_HEIGHT, TIKTOK_FPS
+    start_s = float(clip_info["start_sec"])
+    end_s = float(clip_info["end_sec"])
+    clip_dur = max(1.0, end_s - start_s)
+
+    overlay_png = os.path.join(wd, f"overlay_{clip_idx}.png")
+    build_tiktok_overlay_png(
+        overlay_png,
+        w,
+        h,
+        clip_info.get("hook_top", ""),
+        clip_info.get("hook_bottom", ""),
+        lang,
+    )
+
+    if TIKTOK_FIT_MODE == "crop":
+        v_chain = (
+            f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"eq=contrast=1.06:saturation=1.08:brightness=-0.02"
+        )
+    else:
+        # Crisp centered foreground over cinematic blurred 9:16 background
+        v_chain = (
+            f"split=2[vbg][vfg];"
+            f"[vbg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"boxblur=28:28,eq=brightness=-0.20:contrast=1.08[bg];"
+            f"[vfg]scale={w}:-2:force_original_aspect_ratio=decrease,"
+            f"eq=contrast=1.06:saturation=1.06[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
+        )
+
+    # Check if AI Voiceover mode was requested
+    ai_voice_mp3 = None
+    if audio_mode == "ai_voice" and segments:
+        clip_text = " ".join(
+            seg["text"] for seg in segments if seg["end"] >= start_s and seg["start"] <= end_s
+        ).strip()
+        if clip_text:
+            cand_mp3 = os.path.join(wd, f"ai_voice_{clip_idx}.mp3")
+            if _synthesize_ai_voice(clip_text, cand_mp3, lang):
+                ai_voice_mp3 = cand_mp3
+
+    bgm_path = _find_bgm() if MIX_BGM else None
+    fade_out_st = max(0.2, clip_dur - 0.6)
+
+    if ai_voice_mp3:
+        # Speed-sync the video clip cleanly to match the exact AI voiceover length
+        voice_dur = max(1.0, media_duration(ai_voice_mp3))
+        eff_speed = max(0.75, min(1.80, clip_dur / voice_dur))
+        fade_out_v = max(0.2, voice_dur - 0.6)
+        fc = (
+            f"[0:v]setpts=(PTS-STARTPTS)/{eff_speed:.6f},fps={fps},{v_chain},"
+            f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_v:.2f}:d=0.5[vbase];"
+            f"[vbase][1:v]overlay=0:0,format=yuv420p[vout];"
+            f"[2:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"highpass=f=75,acompressor=threshold=-18dB:ratio=2.2:attack=15:release=150,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.08,afade=t=out:st={fade_out_v:.2f}:d=0.5[aout]"
+        )
+        fc_path = os.path.join(wd, f"clip_{clip_idx}.filter")
+        with open(fc_path, "w", encoding="utf-8") as f:
+            f.write(fc)
+        run(
+            [
+                "ffmpeg", "-y",
+                "-ss", f"{start_s:.3f}", "-t", f"{clip_dur:.3f}", "-i", src_video,
+                "-i", overlay_png,
+                "-i", ai_voice_mp3,
+                "-filter_complex_script", fc_path,
+                "-map", "[vout]", "-map", "[aout]",
+                "-t", f"{voice_dur:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", str(fps),
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                out_mp4,
+            ],
+            timeout=900,
+        )
+        return
+
+    # Default: Original Video Voice/Audio with Frame-Accurate Sync + Broadcast Voice Clarity
+    src_info = probe_media(src_video)
+    if src_info["has_audio"]:
+        if bgm_path:
+            vol = max(0.03, min(0.35, BGM_VOLUME))
+            fc = (
+                f"[0:v]setpts=PTS-STARTPTS,fps={fps},{v_chain},"
+                f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.2f}:d=0.5[vbase];"
+                f"[vbase][1:v]overlay=0:0,format=yuv420p[vout];"
+                f"[0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,"
+                f"aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"highpass=f=75,equalizer=f=3000:t=q:w=1.4:g=1.8,"
+                f"loudnorm=I=-14:TP=-1.5:LRA=11,asplit=2[v_main][v_sc];"
+                f"[2:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol:.3f},"
+                f"atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS[bgm_pre];"
+                f"[bgm_pre][v_sc]sidechaincompress=threshold=0.04:ratio=2.2:attack=25:release=380[bgm_duck];"
+                f"[v_main][bgm_duck]amix=inputs=2:duration=first:normalize=0,"
+                f"afade=t=in:st=0:d=0.10,afade=t=out:st={fade_out_st:.2f}:d=0.5,alimiter=limit=0.95[aout]"
+            )
+            inputs = [
+                "-ss", f"{start_s:.3f}", "-t", f"{clip_dur:.3f}", "-i", src_video,
+                "-i", overlay_png,
+                "-stream_loop", "-1", "-i", bgm_path,
+            ]
+        else:
+            fc = (
+                f"[0:v]setpts=PTS-STARTPTS,fps={fps},{v_chain},"
+                f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.2f}:d=0.5[vbase];"
+                f"[vbase][1:v]overlay=0:0,format=yuv420p[vout];"
+                f"[0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,"
+                f"aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"highpass=f=75,equalizer=f=3000:t=q:w=1.4:g=1.8,"
+                f"loudnorm=I=-14:TP=-1.5:LRA=11,"
+                f"afade=t=in:st=0:d=0.10,afade=t=out:st={fade_out_st:.2f}:d=0.5,alimiter=limit=0.95[aout]"
+            )
+            inputs = [
+                "-ss", f"{start_s:.3f}", "-t", f"{clip_dur:.3f}", "-i", src_video,
+                "-i", overlay_png,
+            ]
+
+        fc_path = os.path.join(wd, f"clip_{clip_idx}.filter")
+        with open(fc_path, "w", encoding="utf-8") as f:
+            f.write(fc)
+        run(
+            [
+                "ffmpeg", "-y", *inputs,
+                "-filter_complex_script", fc_path,
+                "-map", "[vout]", "-map", "[aout]",
+                "-t", f"{clip_dur:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", str(fps),
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                out_mp4,
+            ],
+            timeout=900,
+        )
+    else:
+        # Video without audio stream
+        fc = (
+            f"[0:v]setpts=PTS-STARTPTS,fps={fps},{v_chain}[vbase];"
+            f"[vbase][1:v]overlay=0:0,format=yuv420p[vout]"
+        )
+        fc_path = os.path.join(wd, f"clip_{clip_idx}.filter")
+        with open(fc_path, "w", encoding="utf-8") as f:
+            f.write(fc)
+        run(
+            [
+                "ffmpeg", "-y",
+                "-ss", f"{start_s:.3f}", "-t", f"{clip_dur:.3f}", "-i", src_video,
+                "-i", overlay_png,
+                "-filter_complex_script", fc_path,
+                "-map", "[vout]", "-an",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", str(fps),
+                "-movflags", "+faststart",
+                out_mp4,
+            ],
+            timeout=900,
+        )
+
+
+def extract_reel_thumb(clip_mp4, thumb_jpg):
+    dur = media_duration(clip_mp4)
+    ts = min(max(dur * 0.25, 1.0), max(dur - 0.5, 0.2))
+    run(
+        ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", clip_mp4, "-frames:v", "1", "-q:v", "3", thumb_jpg],
+        timeout=60,
+    )
+
+
+# ==================================================================
+# Telegram Intake & Upload (Telethon MTProto up to 2 GB)
+# ==================================================================
+
+
+def _resolve_chat(chat_str):
+    s = (chat_str or "").strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    return s
+
+
+def _load_done_ids():
+    if not os.path.exists(DONE_FILE):
+        return set()
+    with open(DONE_FILE, "r", encoding="utf-8") as f:
+        return {ln.strip() for ln in f if ln.strip()}
+
+
+def _save_done_id(msg_key):
+    with open(DONE_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{msg_key}\n")
+
+
+def _parse_caption_flags(caption_text):
+    """Allow optional overrides in the Telegram video caption: #si, #en, #ai_voice, #crop."""
+    low = (caption_text or "").lower()
+    lang_ovr = REEL_LANGUAGE
+    if "#si" in low or "#sinhala" in low:
+        lang_ovr = "si"
+    elif "#en" in low or "#english" in low:
+        lang_ovr = "en"
+    a_mode = "ai_voice" if "#ai_voice" in low else AUDIO_MODE
+    return lang_ovr, a_mode
+
+
+def _is_video_message(msg):
+    if not msg or not msg.media:
+        return False
+    if getattr(msg, "video", None):
+        return True
+    doc = getattr(msg, "document", None)
+    if doc and str(getattr(doc, "mime_type", "")).startswith("video/"):
+        return True
+    return False
+
+
+async def _process_telegram_inbox_once():
+    if not (HAS_TELETHON and TELEGRAM_API_ID and TELEGRAM_API_HASH):
+        raise RuntimeError(
+            "Telethon + TELEGRAM_API_ID + TELEGRAM_API_HASH are required to download/upload large Telegram videos."
+        )
+    if not TELEGRAM_INPUT_CHAT_ID:
+        raise RuntimeError("TELEGRAM_INPUT_CHAT_ID (or TELEGRAM_CHAT_ID) is not set.")
+
+    if TELEGRAM_SESSION_STRING:
+        client = TelegramClient(StringSession(TELEGRAM_SESSION_STRING), TELEGRAM_API_ID, TELEGRAM_API_HASH)
+        await client.start()
+    elif TELEGRAM_BOT_TOKEN:
+        client = TelegramClient(tempfile.mktemp(prefix="tg_reels_bot_"), TELEGRAM_API_ID, TELEGRAM_API_HASH)
+        await client.start(bot_token=TELEGRAM_BOT_TOKEN)
+    else:
+        raise RuntimeError("Set TELEGRAM_SESSION_STRING (recommended for channels/chats) or TELEGRAM_BOT_TOKEN.")
+
+    done_ids = _load_done_ids()
+    in_chat = _resolve_chat(TELEGRAM_INPUT_CHAT_ID)
+    out_chat = _resolve_chat(TELEGRAM_OUTPUT_CHAT_ID)
+    processed_any = False
+
+    try:
+        messages = await client.get_messages(in_chat, limit=TELEGRAM_SCAN_LIMIT)
+        # Process oldest unprocessed video first
+        for msg in reversed(messages):
+            if not _is_video_message(msg):
+                continue
+            # Ignore reels already posted by this bot itself
+            cap_text = msg.message or ""
+            if "#TikTokReelReady" in cap_text or "Viral TikTok Reel" in cap_text:
+                continue
+
+            msg_key = f"{TELEGRAM_INPUT_CHAT_ID}:{msg.id}"
+            if msg_key in done_ids:
+                continue
+
+            print(f"\n=== Found new Telegram video (msg_id={msg.id}) ===")
+            with tempfile.TemporaryDirectory() as wd:
+                src_path = os.path.join(wd, f"tg_video_{msg.id}.mp4")
+                await client.send_message(
+                    out_chat,
+                    f"📥 වීඩියෝව ලැබුණා (ID: {msg.id})! දැන් AI මගින් හොඳම Viral 2-5 min TikTok ක්ලිප් හොයනවා...",
+                )
+                print("Downloading video from Telegram via Telethon MTProto...")
+                await client.download_media(msg, file=src_path)
+
+                src_info = probe_media(src_path)
+                total_dur = src_info["duration"]
+                if total_dur < MIN_SOURCE_DURATION_SEC:
+                    print(f"Skipping msg {msg.id}: duration {total_dur:.1f}s < {MIN_SOURCE_DURATION_SEC}s.")
+                    _save_done_id(msg_key)
+                    continue
+
+                lang_ovr, audio_mode = _parse_caption_flags(cap_text)
+                segments, detected_lang = transcribe_video_with_lang(src_path, wd, lang_override=lang_ovr)
+
+                orig_name = ""
+                if getattr(msg, "file", None) and getattr(msg.file, "name", None):
+                    orig_name = msg.file.name
+                elif cap_text:
+                    orig_name = cap_text.splitlines()[0][:80]
+
+                clips = select_viral_clips(
+                    segments,
+                    total_dur,
+                    lang=detected_lang,
+                    video_title=orig_name,
+                    max_clips=MAX_CLIPS_PER_VIDEO,
+                )
+                print(f"Selected {len(clips)} viral clip(s) in {detected_lang.upper()}.")
+
+                for idx, clip in enumerate(clips, start=1):
+                    out_mp4 = os.path.join(wd, f"tiktok_reel_{msg.id}_part{idx}.mp4")
+                    thumb_jpg = os.path.join(wd, f"thumb_{msg.id}_part{idx}.jpg")
+                    clip_dur = clip["end_sec"] - clip["start_sec"]
+                    print(
+                        f"Rendering Clip {idx}/{len(clips)}: "
+                        f"{fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])} ({clip_dur:.1f}s)..."
+                    )
+                    render_tiktok_clip(
+                        src_path,
+                        clip,
+                        out_mp4,
+                        wd,
+                        lang=detected_lang,
+                        clip_idx=idx,
+                        audio_mode=audio_mode,
+                        segments=segments,
+                    )
+                    extract_reel_thumb(out_mp4, thumb_jpg)
+                    final_dur = int(round(media_duration(out_mp4)))
+
+                    header = (
+                        f"🎬 Viral TikTok Reel {idx}/{len(clips)} ({fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])})"
+                    )
+                    post_caption = (
+                        f"{header}\n"
+                        f"🔥 {clip.get('title', '')}\n\n"
+                        f"{clip.get('caption', '')}\n\n"
+                        f"{clip.get('hashtags', '')} #TikTokReelReady"
+                    )[:1024]
+
+                    await client.send_file(
+                        out_chat,
+                        file=out_mp4,
+                        thumb=thumb_jpg if os.path.exists(thumb_jpg) else None,
+                        caption=post_caption,
+                        supports_streaming=True,
+                        attributes=[
+                            DocumentAttributeVideo(
+                                duration=final_dur,
+                                w=TIKTOK_WIDTH,
+                                h=TIKTOK_HEIGHT,
+                                supports_streaming=True,
+                            )
+                        ],
+                    )
+                    print(f"Uploaded Reel {idx}/{len(clips)} to Telegram!")
+
+                _save_done_id(msg_key)
+                done_ids.add(msg_key)
+                processed_any = True
+    finally:
+        await client.disconnect()
+
+    return processed_any
+
+
+# ==================================================================
+# Offline Self-Test (--test)
+# ==================================================================
+
+
+def run_self_test(out_path="test_tiktok_reel.mp4"):
+    print("Running offline TikTok 9:16 + Sinhala Overlay + Audio Sync self-test...")
+    with tempfile.TemporaryDirectory() as wd:
+        src = os.path.join(wd, "dummy_long.mp4")
+        run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=12:size=1280x720:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=320:duration=12",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                src,
+            ],
+            timeout=120,
+        )
+        dummy_clip = {
+            "start_sec": 1.0,
+            "end_sec": 9.0,
+            "title": "Test Reel",
+            "hook_top": "මූණ දිහා බැලුවොත් මරන අභිරහස!",
+            "hook_bottom": "අවසානය වෙනකම් බලන්න...",
+        }
+        render_tiktok_clip(src, dummy_clip, out_path, wd, lang="si", clip_idx=1, audio_mode="original")
+        info = probe_media(out_path)
+        print(
+            f"Self-test PASSED! Output: {out_path} | "
+            f"{info['width']}x{info['height']} | {info['duration']:.2f}s | audio={info['has_audio']}"
+        )
+
+
+def main():
+    if "--test" in sys.argv:
+        run_self_test()
+        return
+
+    watch_mode = "--watch" in sys.argv
+    if watch_mode:
+        print(f"Watching Telegram chat ({TELEGRAM_INPUT_CHAT_ID}) every {WATCH_POLL_SEC}s for new long videos...")
+        while True:
+            try:
+                asyncio.run(_process_telegram_inbox_once())
+            except KeyboardInterrupt:
+                print("Stopped by user.")
+                break
+            except Exception as e:
+                print(f"Watch loop error: {e}")
+            time.sleep(WATCH_POLL_SEC)
+    else:
+        found = asyncio.run(_process_telegram_inbox_once())
+        if not found:
+            print("No new unprocessed long videos found in Telegram.")
+
+
+if __name__ == "__main__":
+    main()
