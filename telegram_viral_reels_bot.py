@@ -88,10 +88,10 @@ WATCH_POLL_SEC = max(5, int(os.getenv("WATCH_POLL_SEC", "15")))
 DONE_FILE = os.getenv("DONE_FILE", "done_tg_reels.txt").strip() or "done_tg_reels.txt"
 
 # Viral Reel Clipping Settings (2-5 Minutes Default)
-MIN_CLIP_SEC = int(os.getenv("MIN_CLIP_SEC", "120"))          # 2 min minimum
-MAX_CLIP_SEC = int(os.getenv("MAX_CLIP_SEC", "300"))          # 5 min maximum
+MIN_CLIP_SEC = int(os.getenv("MIN_CLIP_SEC", "55"))           # 55s viral TikTok sweet spot
+MAX_CLIP_SEC = int(os.getenv("MAX_CLIP_SEC", "95"))           # 95s (~1.5 min) high completion rate
 MAX_CLIPS_PER_VIDEO = max(1, min(5, int(os.getenv("MAX_CLIPS_PER_VIDEO", "3"))))
-MIN_SOURCE_DURATION_SEC = int(os.getenv("MIN_SOURCE_DURATION_SEC", "130"))
+MIN_SOURCE_DURATION_SEC = int(os.getenv("MIN_SOURCE_DURATION_SEC", "65"))
 
 # Language Settings: "auto" (detects Sinhala or English from video audio), "si", or "en"
 REEL_LANGUAGE = os.getenv("REEL_LANGUAGE", "auto").strip().lower()
@@ -324,8 +324,12 @@ def gemini_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4
     for model in GEMINI_MODELS:
         for attempt in range(num_keys):
             key = GEMINI_API_KEYS[(_GEMINI_KEY_IDX + attempt) % num_keys]
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+            if key.startswith("AQ."):
+                endpoint = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={key}"
+                headers = {"Content-Type": "application/json"}
+            else:
+                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
             payload = {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -359,7 +363,7 @@ def gemini_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4
     raise RuntimeError(f"All Gemini models/keys failed: {last_err}")
 
 
-def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4):
+def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4, json_mode=False):
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set.")
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -378,6 +382,7 @@ def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4):
                     ],
                     "temperature": float(temperature),
                     "max_tokens": int(max_tokens),
+                    **({"response_format": {"type": "json_object"}} if json_mode else {}),
                 },
                 timeout=90,
             )
@@ -394,14 +399,14 @@ def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4):
     raise RuntimeError(f"All Groq models failed: {last_err}")
 
 
-def ai_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4):
+def ai_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4, json_mode=False):
     if GEMINI_API_KEYS:
         try:
             return gemini_generate(system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature)
         except Exception as e:
-            print(f"Gemini warning ({str(e)[:120]}), falling back to Groq...")
+            print(f"Gemini warning ({str(e)[:140]}), falling back to Groq...")
     if GROQ_API_KEY:
-        return groq_chat(system_prompt, user_prompt, max_tokens=min(max_tokens, 3200), temperature=temperature)
+        return groq_chat(system_prompt, user_prompt, max_tokens=min(max_tokens, 3200), temperature=temperature, json_mode=json_mode)
     raise RuntimeError("Neither GEMINI_API_KEY nor GROQ_API_KEY is configured.")
 
 
@@ -594,21 +599,23 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
     )
 
     sys_prompt = (
-        "You are an elite TikTok & Reels Viral Retention Editor.\n"
+        "You are an elite TikTok Viral Growth & Retention Editor specializing in 55-95 second high-completion Reels.\n"
         f"Analyze the timestamped transcript below and select the TOP {num_clips} most viral, "
-        f"standalone story clips, each strictly between {MIN_CLIP_SEC} seconds (2 min) and "
-        f"{MAX_CLIP_SEC} seconds (5 min) long.\n\n"
-        "SELECTION CRITERIA:\n"
-        "1. Start each clip on a powerful hook, dramatic question, reveal, or intense action moment — "
-        "NEVER start with 'Hello everyone', channel intros, or sponsor reads.\n"
-        "2. End each clip on an emotional peak, chilling twist, satisfying payoff, or cliffhanger — "
+        f"chronological or standalone high-retention clips, each strictly between {MIN_CLIP_SEC}s and {MAX_CLIP_SEC}s long.\n\n"
+        "SELECTION & VIRAL HOOK CRITERIA:\n"
+        "1. Start each clip right inside a shocking reveal, creepy encounter, or dramatic question — "
+        "NEVER start with 'Hello everyone', channel intros, or slow setup.\n"
+        "2. End each clip on a chilling twist, emotional peak, or cliffhanger that makes viewers comment for Part 2 — "
         "NEVER include YouTube outro/subscribe/Patreon plugs.\n"
-        "3. Avoid overlapping clips. Rank them from #1 most viral to least.\n"
+        "3. Avoid overlapping clips. Keep clips strictly between MIN and MAX seconds.\n"
         f"4. Output language: {lang_name}. {lang_rules}\n"
-        "5. hook_top: Ultra-short punchy 4-8 word TikTok top banner text that stops scrolling.\n"
-        "6. hook_bottom: Short 2-4 word bottom retention prompt (e.g. 'අවසානය වෙනකම් බලන්න... 😱' or 'Wait for the twist... 😱').\n\n"
+        "5. hook_top (CRITICAL — STOP SCROLLING IN 1 SECOND): Write a 100% STORY-SPECIFIC, shocking 4-7 word "
+        "curiosity-gap question or fact about THIS EXACT clip (e.g. 'ඇහැ ගැටුණොත් මරන සතා ඉස්සර මනුස්සයෙක්ද?!' or "
+        "'Why does this creature cry while killing?!'). STRICTLY FORBIDDEN: generic phrases like "
+        "'මේ සිදුවීම අවසානය වෙනකම් බලන්න', 'Watch till the end', or 'ඔයාට මොකද හිතෙන්නේ'.\n"
+        "6. hook_bottom: Short 3-5 word cliffhanger CTA (e.g. 'Part 2 ඕන නම් Comment කරන්න!' or 'Comment Part 2 for the twist!').\n\n"
         "Return ONLY valid JSON with this exact schema:\n"
-        '{"clips": [{"start_sec": 120, "end_sec": 285, "title": "...", "hook_top": "...", '
+        '{"clips": [{"start_sec": 45, "end_sec": 120, "title": "...", "hook_top": "...", '
         '"hook_bottom": "...", "caption": "...", "hashtags": "#tag1 #tag2 ...", "reason": "..."}]}'
     )
 
@@ -624,7 +631,7 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
 
     clips = []
     try:
-        raw = ai_generate(sys_prompt, user_prompt, max_tokens=3000, temperature=0.45)
+        raw = ai_generate(sys_prompt, user_prompt, max_tokens=3000, temperature=0.45, json_mode=True)
         m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
         parsed = json.loads(m.group(0) if m else raw)
         for item in (parsed.get("clips") or [])[:num_clips]:
@@ -850,7 +857,7 @@ def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
             box_w = min(w - 60, max_lw + pad_x * 2)
             box_h = total_th + pad_y * 2
             bx1 = (w - box_w) // 2
-            by1 = int(h * 0.13)
+            by1 = int(h * 0.085)
 
             # Soft dark glowing backdrop pill
             pill = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -887,7 +894,7 @@ def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
         b = draw.textbbox((0, 0), clean_bot, font=bot_font, stroke_width=3)
         bw, bh = b[2] - b[0], b[3] - b[1]
         bx = (w - bw) // 2
-        by = int(h * 0.77)
+        by = int(h * 0.79)
         draw.rounded_rectangle(
             [bx - 26, by - 14, bx + bw + 26, by + bh + 18],
             radius=18,
@@ -957,13 +964,14 @@ def render_tiktok_clip(src_video, clip_info, out_mp4, wd, lang, clip_idx=1, audi
             f"eq=contrast=1.06:saturation=1.08:brightness=-0.02"
         )
     else:
-        # Crisp centered foreground over cinematic blurred 9:16 background
+        # Immersive zoomed foreground (~54% vertical height!) over deep dark blurred 9:16 backdrop
+        fg_h = int(h * 0.54)
         v_chain = (
             f"split=2[vbg][vfg];"
             f"[vbg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-            f"boxblur=28:28,eq=brightness=-0.20:contrast=1.08[bg];"
-            f"[vfg]scale={w}:-2:force_original_aspect_ratio=decrease,"
-            f"eq=contrast=1.06:saturation=1.06[fg];"
+            f"boxblur=30:30,eq=brightness=-0.34:contrast=1.12[bg];"
+            f"[vfg]scale=-2:{fg_h}:force_original_aspect_ratio=increase,crop={w}:{fg_h},"
+            f"eq=contrast=1.10:saturation=1.08:brightness=-0.02[fg];"
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
         )
 
