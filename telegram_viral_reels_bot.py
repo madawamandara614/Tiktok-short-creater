@@ -516,7 +516,7 @@ def transcribe_video_with_lang(video_path, wd, lang_override="auto"):
 # ==================================================================
 
 
-def _format_transcript_for_ai(segments, max_chars=28000):
+def _format_transcript_for_ai(segments, max_chars=8500):
     """Compress timestamped transcript cleanly into [MM:SS] lines for the LLM."""
     lines = []
     cur_start = None
@@ -579,13 +579,73 @@ def _snap_to_clean_sentence_bounds(start_sec, end_sec, segments, total_dur):
     return round(snapped_start, 2), round(snapped_end, 2)
 
 
+def _parse_sec(val, default=0.0):
+    """Parse float/int seconds OR 'MM:SS' / 'HH:MM:SS' strings safely."""
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val or "").strip().lower().rstrip("s")
+    if ":" in s:
+        parts = [p for p in s.split(":") if p.strip().isdigit()]
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    try:
+        return float(re.sub(r"[^0-9.]", "", s))
+    except Exception:
+        return float(default)
+
+
+def _generate_story_specific_hook(clip_excerpt, lang, video_title="", part_num=1):
+    """
+    Tiny-prompt (~1500 chars, always under Groq & Gemini limits) hook generator so
+    we NEVER output generic filler captions.
+    """
+    lang_label = "Sinhala (සිංහල)" if lang == "si" else "English"
+    sys_p = (
+        f"You are a viral TikTok copywriter writing in {lang_label}.\n"
+        "Read the short story excerpt below and return ONLY valid JSON:\n"
+        '{"title": "...", "hook_top": "...", "hook_bottom": "...", "caption": "...", "hashtags": "..."}\n'
+        "RULES:\n"
+        "- hook_top: 4-7 shocking, story-specific words about THIS EXACT story (e.g. a creepy question or reveal). "
+        "NEVER write generic text like 'මේ සිදුවීම අවසානය වෙනකම් බලන්න' or 'Watch till the end'.\n"
+        "- hook_bottom: 3-5 words cliffhanger CTA (e.g. 'Part 2 ඕන නම් Comment කරන්න!' or 'Comment Part 2 for the twist!')."
+    )
+    user_p = f"Title: {video_title}\nPart: {part_num}\nExcerpt:\n{(clip_excerpt or '')[:1600]}"
+    try:
+        raw = ai_generate(sys_p, user_p, max_tokens=600, temperature=0.65, json_mode=True)
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        d = json.loads(m.group(0) if m else raw)
+        ht = str(d.get("hook_top") or "").strip()
+        if ht and "අවසානය වෙනකම් බලන්න" not in ht:
+            return {
+                "title": str(d.get("title") or video_title or f"Part {part_num}").strip(),
+                "hook_top": ht,
+                "hook_bottom": str(d.get("hook_bottom") or ("Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!")).strip(),
+                "caption": str(d.get("caption") or ht).strip(),
+                "hashtags": str(d.get("hashtags") or ("#DarkFilesLK #SinhalaHorror #SinhalaTikTok #FYP" if lang == "si" else "#HorrorStory #TikTok #Viral #FYP")).strip(),
+            }
+    except Exception as e:
+        print(f"Tiny-prompt hook generator warning: {str(e)[:140]}")
+
+    # Last-resort dynamic extract directly from the clip's own words/title (never static filler!)
+    words = [w for w in re.sub(r"[\r\n]+", " ", clip_excerpt or video_title or "").split() if len(w) > 1]
+    snippet_hook = " ".join(words[:6]).rstrip(",.;:-") + "..." if words else (video_title[:45] or f"Part {part_num}")
+    return {
+        "title": video_title[:60] or f"Part {part_num}",
+        "hook_top": snippet_hook,
+        "hook_bottom": "Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!",
+        "caption": snippet_hook,
+        "hashtags": "#DarkFilesLK #SinhalaHorror #SinhalaTikTok #FYP" if lang == "si" else "#HorrorStory #TikTok #Viral #FYP",
+    }
+
+
 def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None):
     """
-    Ask Gemini/Groq to find the top 1..N most viral 2-5 minute clips in the video's
-    exact language (Sinhala or English), with hook overlays, captions, and hashtags.
+    Ask Gemini/Groq to find the top 1..N most viral 55-95s clips in the video's
+    exact language (Sinhala or English), with guaranteed story-specific hooks.
     """
     num_clips = max_clips or MAX_CLIPS_PER_VIDEO
-    # If the source video itself is <= MAX_CLIP_SEC, just make 1 polished TikTok clip
     if total_dur <= MAX_CLIP_SEC + 15:
         num_clips = 1
 
@@ -601,25 +661,22 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
     sys_prompt = (
         "You are an elite TikTok Viral Growth & Retention Editor specializing in 55-95 second high-completion Reels.\n"
         f"Analyze the timestamped transcript below and select the TOP {num_clips} most viral, "
-        f"chronological or standalone high-retention clips, each strictly between {MIN_CLIP_SEC}s and {MAX_CLIP_SEC}s long.\n\n"
+        f"high-retention clips, each strictly between {MIN_CLIP_SEC}s and {MAX_CLIP_SEC}s long.\n\n"
         "SELECTION & VIRAL HOOK CRITERIA:\n"
         "1. Start each clip right inside a shocking reveal, creepy encounter, or dramatic question — "
-        "NEVER start with 'Hello everyone', channel intros, or slow setup.\n"
-        "2. End each clip on a chilling twist, emotional peak, or cliffhanger that makes viewers comment for Part 2 — "
-        "NEVER include YouTube outro/subscribe/Patreon plugs.\n"
-        "3. Avoid overlapping clips. Keep clips strictly between MIN and MAX seconds.\n"
+        "NEVER start with channel intros or slow setup.\n"
+        "2. End each clip on a chilling twist, emotional peak, or cliffhanger that makes viewers comment for Part 2.\n"
+        "3. Avoid overlapping clips. Return numeric seconds for start_sec and end_sec.\n"
         f"4. Output language: {lang_name}. {lang_rules}\n"
-        "5. hook_top (CRITICAL — STOP SCROLLING IN 1 SECOND): Write a 100% STORY-SPECIFIC, shocking 4-7 word "
-        "curiosity-gap question or fact about THIS EXACT clip (e.g. 'ඇහැ ගැටුණොත් මරන සතා ඉස්සර මනුස්සයෙක්ද?!' or "
-        "'Why does this creature cry while killing?!'). STRICTLY FORBIDDEN: generic phrases like "
-        "'මේ සිදුවීම අවසානය වෙනකම් බලන්න', 'Watch till the end', or 'ඔයාට මොකද හිතෙන්නේ'.\n"
+        "5. hook_top (CRITICAL): Write a 100% STORY-SPECIFIC, shocking 4-7 word curiosity-gap question or fact "
+        "about THIS EXACT clip. STRICTLY FORBIDDEN: generic text like 'මේ සිදුවීම අවසානය වෙනකම් බලන්න' or 'Watch till the end'.\n"
         "6. hook_bottom: Short 3-5 word cliffhanger CTA (e.g. 'Part 2 ඕන නම් Comment කරන්න!' or 'Comment Part 2 for the twist!').\n\n"
-        "Return ONLY valid JSON with this exact schema:\n"
+        "Return ONLY valid JSON:\n"
         '{"clips": [{"start_sec": 45, "end_sec": 120, "title": "...", "hook_top": "...", '
         '"hook_bottom": "...", "caption": "...", "hashtags": "#tag1 #tag2 ...", "reason": "..."}]}'
     )
 
-    transcript_text = _format_transcript_for_ai(segments)
+    transcript_text = _format_transcript_for_ai(segments, max_chars=8500)
     user_prompt = (
         f"Video Title / Filename: {video_title or 'Uploaded Video'}\n"
         f"Total Video Duration: {int(total_dur)} seconds ({fmt_mmss(total_dur)})\n"
@@ -631,69 +688,65 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
 
     clips = []
     try:
-        raw = ai_generate(sys_prompt, user_prompt, max_tokens=3000, temperature=0.45, json_mode=True)
+        raw = ai_generate(sys_prompt, user_prompt, max_tokens=2200, temperature=0.45, json_mode=True)
         m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
         parsed = json.loads(m.group(0) if m else raw)
-        for item in (parsed.get("clips") or [])[:num_clips]:
-            raw_s = float(item.get("start_sec", 0))
-            raw_e = float(item.get("end_sec", raw_s + MIN_CLIP_SEC))
+        for idx_i, item in enumerate((parsed.get("clips") or [])[:num_clips], start=1):
+            raw_s = _parse_sec(item.get("start_sec"), 0.0)
+            raw_e = _parse_sec(item.get("end_sec"), raw_s + MIN_CLIP_SEC)
             if raw_e <= raw_s:
-                continue
+                raw_e = raw_s + MIN_CLIP_SEC
             s_sec, e_sec = _snap_to_clean_sentence_bounds(raw_s, raw_e, segments, total_dur)
-            if (e_sec - s_sec) < min(MIN_CLIP_SEC * 0.75, total_dur * 0.8):
+            if (e_sec - s_sec) < min(30.0, total_dur * 0.5):
                 continue
+            ht = str(item.get("hook_top") or "").strip()
+            hb = str(item.get("hook_bottom") or "").strip()
+            if not ht or "අවසානය වෙනකම් බලන්න" in ht or "watch till the end" in ht.lower():
+                clip_txt = " ".join(seg["text"] for seg in segments if seg["end"] >= s_sec and seg["start"] <= e_sec)
+                gen = _generate_story_specific_hook(clip_txt, lang, video_title=video_title, part_num=idx_i)
+                ht = gen["hook_top"]
+                hb = hb or gen["hook_bottom"]
             clips.append(
                 {
                     "start_sec": s_sec,
                     "end_sec": e_sec,
-                    "title": str(item.get("title") or "").strip(),
-                    "hook_top": str(item.get("hook_top") or "").strip(),
-                    "hook_bottom": str(item.get("hook_bottom") or "").strip(),
-                    "caption": str(item.get("caption") or "").strip(),
+                    "title": str(item.get("title") or f"Part {idx_i}").strip(),
+                    "hook_top": ht,
+                    "hook_bottom": hb or ("Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!"),
+                    "caption": str(item.get("caption") or ht).strip(),
                     "hashtags": str(item.get("hashtags") or "").strip(),
                     "reason": str(item.get("reason") or "").strip(),
                 }
             )
     except Exception as e:
-        print(f"Viral clip AI selection warning ({str(e)[:140]}), using fallback highlight window...")
+        print(f"Viral clip AI selection warning ({str(e)[:200]}), building smart highlights with dedicated AI hooks...")
 
-    # Safe fallback if AI returned nothing usable
+    # If big selection failed, carve clean non-overlapping 75s highlights & run tiny-prompt AI hook on each!
     if not clips:
-        s_sec, e_sec = _snap_to_clean_sentence_bounds(
-            min(total_dur * 0.2, max(0.0, total_dur - MIN_CLIP_SEC)),
-            min(total_dur, min(total_dur * 0.2, max(0.0, total_dur - MIN_CLIP_SEC)) + min(180, MAX_CLIP_SEC)),
-            segments,
-            total_dur,
-        )
-        if lang == "si":
+        target_len = min(MAX_CLIP_SEC, max(MIN_CLIP_SEC, 75))
+        starts = [max(0.0, total_dur * 0.15)]
+        if num_clips >= 2 and total_dur > target_len * 2.2:
+            starts.append(total_dur * 0.48)
+        if num_clips >= 3 and total_dur > target_len * 3.2:
+            starts.append(max(0.0, total_dur * 0.78 - target_len * 0.3))
+        for p_idx, st in enumerate(starts[:num_clips], start=1):
+            s_sec, e_sec = _snap_to_clean_sentence_bounds(st, min(total_dur, st + target_len), segments, total_dur)
+            clip_txt = " ".join(seg["text"] for seg in segments if seg["end"] >= s_sec and seg["start"] <= e_sec)
+            gen = _generate_story_specific_hook(clip_txt, lang, video_title=video_title, part_num=p_idx)
             clips.append(
                 {
                     "start_sec": s_sec,
                     "end_sec": e_sec,
-                    "title": "වෛරල් කොටස",
-                    "hook_top": "මේ සිදුවීම අවසානය වෙනකම් බලන්න! 😱",
-                    "hook_bottom": "ඔයාට මොකද හිතෙන්නේ? 👇",
-                    "caption": "මේ කතාවේ වැදගත්ම කොටස අවසානය වෙනකම් බලන්න!",
-                    "hashtags": "#SinhalaTikTok #SriLanka #ViralLK #FYP",
-                    "reason": "Fallback core highlight segment",
-                }
-            )
-        else:
-            clips.append(
-                {
-                    "start_sec": s_sec,
-                    "end_sec": e_sec,
-                    "title": "Viral Highlight",
-                    "hook_top": "WAIT UNTIL YOU SEE WHAT HAPPENS! 😱",
-                    "hook_bottom": "Watch till the end... 👇",
-                    "caption": "You won't believe how this story turns out. Watch till the end!",
-                    "hashtags": "#TikTok #Viral #StoryTime #FYP",
-                    "reason": "Fallback core highlight segment",
+                    "title": gen["title"],
+                    "hook_top": gen["hook_top"],
+                    "hook_bottom": gen["hook_bottom"],
+                    "caption": gen["caption"],
+                    "hashtags": gen["hashtags"],
+                    "reason": "Auto highlight with story-specific AI hook",
                 }
             )
 
     return clips
-
 
 # ==================================================================
 # Optional AI Voiceover Mode (Only if AUDIO_MODE="ai_voice" or #ai_voice)
