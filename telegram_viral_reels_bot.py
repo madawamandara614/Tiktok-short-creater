@@ -314,54 +314,148 @@ def _load_font(font_path, size):
 # ==================================================================
 
 
-def gemini_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4, timeout=75):
+def _gemini_endpoints_for_key(model, key):
+    """Return candidate endpoints for Vertex Express (AQ.) and AI Studio (AIza) keys."""
+    if key.startswith("AQ."):
+        return [
+            (
+                f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={key}",
+                {"Content-Type": "application/json"},
+            ),
+            (
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                {"x-goog-api-key": key, "Content-Type": "application/json"},
+            ),
+        ]
+    return [
+        (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            {"x-goog-api-key": key, "Content-Type": "application/json"},
+        )
+    ]
+
+
+def gemini_generate(system_prompt, user_prompt, max_tokens=4096, temperature=0.4, timeout=75, audio_b64=None):
     global _GEMINI_KEY_IDX
     if not GEMINI_API_KEYS:
         raise RuntimeError("GEMINI_API_KEY is not set.")
 
     last_err = None
     num_keys = len(GEMINI_API_KEYS)
+    user_parts = []
+    if audio_b64:
+        user_parts.append({"inlineData": {"mimeType": "audio/mp3", "data": audio_b64}})
+    user_parts.append({"text": user_prompt})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": user_parts}],
+        "generationConfig": {
+            "maxOutputTokens": max(int(max_tokens), 768),
+            "temperature": float(temperature),
+        },
+    }
+
     for model in GEMINI_MODELS:
         for attempt in range(num_keys):
             key = GEMINI_API_KEYS[(_GEMINI_KEY_IDX + attempt) % num_keys]
-            if key.startswith("AQ."):
-                endpoint = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={key}"
-                headers = {"Content-Type": "application/json"}
-            else:
-                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
-            payload = {
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {
-                    "maxOutputTokens": max(int(max_tokens), 768),
-                    "temperature": float(temperature),
-                },
-            }
-            try:
-                r = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
-                if r.status_code == 429:
-                    last_err = f"{model} rate-limited (429)"
-                    _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % num_keys
-                    time.sleep(2.0)
-                    continue
-                if r.status_code != 200:
-                    last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
-                    continue
-                data = r.json()
-                cands = data.get("candidates") or []
-                if cands:
-                    parts = (cands[0].get("content") or {}).get("parts") or []
-                    non_thought = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-                    text = "".join(non_thought or [p.get("text", "") for p in parts]).strip()
-                    if text:
+            for endpoint, headers in _gemini_endpoints_for_key(model, key):
+                try:
+                    r = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+                    if r.status_code == 429:
+                        last_err = f"{model} rate-limited (429)"
                         _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % num_keys
-                        print(f"  [AI Engine: Gemini {model}]")
-                        return text
-            except Exception as e:
-                last_err = str(e)
+                        time.sleep(2.0)
+                        break
+                    if r.status_code != 200:
+                        last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
+                        continue
+                    data = r.json()
+                    cands = data.get("candidates") or []
+                    if cands:
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        non_thought = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+                        text = "".join(non_thought or [p.get("text", "") for p in parts]).strip()
+                        if text:
+                            _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + 1) % num_keys
+                            mode_tag = "Audio+Text" if audio_b64 else "Text"
+                            print(f"  [AI Engine: Gemini {model} ({mode_tag})]")
+                            return text
+                except Exception as e:
+                    last_err = str(e)
     raise RuntimeError(f"All Gemini models/keys failed: {last_err}")
 
+
+def generate_gemini_audio_caption(src_video, start_sec, end_sec, lang, wd, clip_idx=1, video_title=""):
+    """
+    Extract a compact 32kbps mono MP3 of THIS exact 55-95s clip and let Gemini LISTEN
+    directly to the audio to generate 100% spelling-accurate Sinhala or English
+    hook_top, hook_bottom, title, caption, and hashtags (bypasses garbled Whisper Sinhala!).
+    """
+    if not GEMINI_API_KEYS:
+        return None
+    clip_dur = max(5.0, min(110.0, float(end_sec) - float(start_sec)))
+    audio_mp3 = os.path.join(wd, f"gem_cap_audio_{clip_idx}.mp3")
+    try:
+        run(
+            [
+                "ffmpeg", "-y",
+                "-ss", f"{float(start_sec):.2f}", "-t", f"{clip_dur:.2f}",
+                "-i", src_video, "-vn", "-map", "0:a:0",
+                "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                audio_mp3,
+            ],
+            timeout=90,
+        )
+        if not os.path.exists(audio_mp3) or os.path.getsize(audio_mp3) < 1000:
+            return None
+        with open(audio_mp3, "rb") as af:
+            b64_audio = base64.b64encode(af.read()).decode("ascii")
+    except Exception as e:
+        print(f"Clip audio extract note: {str(e)[:100]}")
+        return None
+
+    if lang == "si":
+        sys_p = (
+            "ඔබ ශ්‍රී ලංකාවේ අතිශය ජනප්‍රිය Horror/Mystery TikTok නාලිකාවක ප්‍රධාන සිංහල Copywriter කෙනෙකි.\n"
+            "මෙම වීඩියෝ ක්ලිප් එකේ හඬපටය (audio) හොඳින් අහලා, 100% නිවැරදි සිංහල අක්ෂර වින්‍යාසයෙන් "
+            "වැඩිම Views එන TikTok Caption පැකේජයක් හදන්න.\n"
+            "දැඩි නීති:\n"
+            "1. hook_top: තිරයේ උඩින් දාන වචන 4-6ක කෙටි, කුතුහලය අවුස්සන සිංහල වාක්‍යයක් "
+            "(100% පිරිසිදු සිංහල අකුරු පමණයි — ඉංග්‍රීසි අකුරු හෝ වැරදි අකුරු එපා! "
+            "උදා: 'ඇහැ ගැටුණොත් මරන අභිරහස් සතා!', 'මේ මිනිසාට එවරස්ට් කන්දේදී වුණ දේ!').\n"
+            "2. hook_bottom: යටින් දාන වචන 3-5ක පිරිසිදු සිංහල පණිවිඩයක් "
+            "(උදා: 'දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!' — කිසිම ඉංග්‍රීසි අකුරක් දාන්න එපා!).\n"
+            "3. title, caption, hashtags: TikTok description එකට දාන පිරිසිදු සිංහල title, caption සහ hashtags.\n"
+            'Return ONLY valid JSON: {"title": "...", "hook_top": "...", "hook_bottom": "...", "caption": "...", "hashtags": "..."}'
+        )
+    else:
+        sys_p = (
+            "You are an elite viral TikTok Horror/Mystery Copywriter.\n"
+            "Listen carefully to this clip's audio and create a high-retention English TikTok caption package.\n"
+            "RULES:\n"
+            "1. hook_top: 4-7 shocking, story-specific words about THIS exact clip.\n"
+            "2. hook_bottom: 3-5 word cliffhanger CTA (e.g. 'Comment Part 2 for the twist!').\n"
+            'Return ONLY valid JSON: {"title": "...", "hook_top": "...", "hook_bottom": "...", "caption": "...", "hashtags": "..."}'
+        )
+
+    user_p = f"Video title hint: {video_title or 'Story Clip'}\nListen to the audio and return ONLY valid JSON:"
+    try:
+        raw = gemini_generate(sys_p, user_p, max_tokens=1024, temperature=0.5, timeout=90, audio_b64=b64_audio)
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        d = json.loads(m.group(0) if m else raw)
+        ht = str(d.get("hook_top") or "").strip()
+        if ht:
+            return {
+                "title": str(d.get("title") or "").strip(),
+                "hook_top": ht,
+                "hook_bottom": str(d.get("hook_bottom") or ("දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!" if lang == "si" else "Comment Part 2!")).strip(),
+                "caption": str(d.get("caption") or "").strip(),
+                "hashtags": str(d.get("hashtags") or "").strip(),
+            }
+    except Exception as e:
+        print(f"Gemini audio caption warning: {str(e)[:180]}")
+    return None
 
 def groq_chat(system_prompt, user_prompt, max_tokens=3200, temperature=0.4, json_mode=False):
     if not GROQ_API_KEY:
@@ -609,7 +703,7 @@ def _generate_story_specific_hook(clip_excerpt, lang, video_title="", part_num=1
         "RULES:\n"
         "- hook_top: 4-7 shocking, story-specific words about THIS EXACT story (e.g. a creepy question or reveal). "
         "NEVER write generic text like 'මේ සිදුවීම අවසානය වෙනකම් බලන්න' or 'Watch till the end'.\n"
-        "- hook_bottom: 3-5 words cliffhanger CTA (e.g. 'Part 2 ඕන නම් Comment කරන්න!' or 'Comment Part 2 for the twist!')."
+        "- hook_bottom: 3-5 words cliffhanger CTA (e.g. 'දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!' or 'Comment Part 2 for the twist!')."
     )
     user_p = f"Title: {video_title}\nPart: {part_num}\nExcerpt:\n{(clip_excerpt or '')[:1600]}"
     try:
@@ -621,7 +715,7 @@ def _generate_story_specific_hook(clip_excerpt, lang, video_title="", part_num=1
             return {
                 "title": str(d.get("title") or video_title or f"Part {part_num}").strip(),
                 "hook_top": ht,
-                "hook_bottom": str(d.get("hook_bottom") or ("Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!")).strip(),
+                "hook_bottom": str(d.get("hook_bottom") or ("දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!" if lang == "si" else "Comment Part 2!")).strip(),
                 "caption": str(d.get("caption") or ht).strip(),
                 "hashtags": str(d.get("hashtags") or ("#DarkFilesLK #SinhalaHorror #SinhalaTikTok #FYP" if lang == "si" else "#HorrorStory #TikTok #Viral #FYP")).strip(),
             }
@@ -634,7 +728,7 @@ def _generate_story_specific_hook(clip_excerpt, lang, video_title="", part_num=1
     return {
         "title": video_title[:60] or f"Part {part_num}",
         "hook_top": snippet_hook,
-        "hook_bottom": "Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!",
+        "hook_bottom": "දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!" if lang == "si" else "Comment Part 2!",
         "caption": snippet_hook,
         "hashtags": "#DarkFilesLK #SinhalaHorror #SinhalaTikTok #FYP" if lang == "si" else "#HorrorStory #TikTok #Viral #FYP",
     }
@@ -670,7 +764,7 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
         f"4. Output language: {lang_name}. {lang_rules}\n"
         "5. hook_top (CRITICAL): Write a 100% STORY-SPECIFIC, shocking 4-7 word curiosity-gap question or fact "
         "about THIS EXACT clip. STRICTLY FORBIDDEN: generic text like 'මේ සිදුවීම අවසානය වෙනකම් බලන්න' or 'Watch till the end'.\n"
-        "6. hook_bottom: Short 3-5 word cliffhanger CTA (e.g. 'Part 2 ඕන නම් Comment කරන්න!' or 'Comment Part 2 for the twist!').\n\n"
+        "6. hook_bottom: Short 3-5 word cliffhanger CTA (e.g. 'දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!' or 'Comment Part 2 for the twist!').\n\n"
         "Return ONLY valid JSON:\n"
         '{"clips": [{"start_sec": 45, "end_sec": 120, "title": "...", "hook_top": "...", '
         '"hook_bottom": "...", "caption": "...", "hashtags": "#tag1 #tag2 ...", "reason": "..."}]}'
@@ -712,7 +806,7 @@ def select_viral_clips(segments, total_dur, lang, video_title="", max_clips=None
                     "end_sec": e_sec,
                     "title": str(item.get("title") or f"Part {idx_i}").strip(),
                     "hook_top": ht,
-                    "hook_bottom": hb or ("Part 2 ඕන නම් Comment කරන්න!" if lang == "si" else "Comment Part 2!"),
+                    "hook_bottom": hb or ("දෙවෙනි කොටස ඕන නම් කමෙන්ට් කරන්න!" if lang == "si" else "Comment Part 2!"),
                     "caption": str(item.get("caption") or ht).strip(),
                     "hashtags": str(item.get("hashtags") or "").strip(),
                     "reason": str(item.get("reason") or "").strip(),
@@ -859,7 +953,36 @@ def _synthesize_ai_voice(text, out_mp3, lang):
 # ==================================================================
 
 
-def _wrap_text(draw, text, font, max_w):
+def _measure_mixed(draw, text, si_font, en_font, stroke_w=0):
+    total_w = 0
+    max_h = 0
+    for seg in re.findall(r"[\x00-\x7F]+|[^\x00-\x7F]+", text or ""):
+        fnt = en_font if all(ord(c) < 128 for c in seg) else si_font
+        b = draw.textbbox((0, 0), seg, font=fnt, stroke_width=stroke_w)
+        total_w += b[2] - b[0]
+        max_h = max(max_h, b[3] - b[1])
+    return total_w, max_h
+
+
+def _draw_mixed(draw, x, y, text, si_font, en_font, fill, stroke_w=0, stroke_fill=(0, 0, 0, 255)):
+    cur_x = x
+    for seg in re.findall(r"[\x00-\x7F]+|[^\x00-\x7F]+", text or ""):
+        is_ascii = all(ord(c) < 128 for c in seg)
+        fnt = en_font if is_ascii else si_font
+        y_off = 3 if is_ascii else 0
+        draw.text(
+            (cur_x, y + y_off),
+            seg,
+            font=fnt,
+            fill=fill,
+            stroke_width=stroke_w,
+            stroke_fill=stroke_fill,
+        )
+        b = draw.textbbox((cur_x, y + y_off), seg, font=fnt, stroke_width=stroke_w)
+        cur_x = b[2]
+
+
+def _wrap_text_mixed(draw, text, si_font, en_font, max_w, stroke_w=4):
     words = (text or "").split()
     if not words:
         return []
@@ -867,8 +990,8 @@ def _wrap_text(draw, text, font, max_w):
     cur = words[0]
     for w in words[1:]:
         test = f"{cur} {w}"
-        box = draw.textbbox((0, 0), test, font=font)
-        if (box[2] - box[0]) <= max_w:
+        tw, _ = _measure_mixed(draw, test, si_font, en_font, stroke_w=stroke_w)
+        if tw <= max_w:
             cur = test
         else:
             lines.append(cur)
@@ -879,47 +1002,49 @@ def _wrap_text(draw, text, font, max_w):
 
 def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
     """
-    Create a transparent 1080x1920 PNG with crisp Sinhala/English top hook banner,
-    bottom retention prompt, and optional brand watermark (zero FFmpeg font issues!).
+    Create a transparent 9:16 PNG with mixed Sinhala + English font rendering
+    (ZERO □□□□ tofu boxes ever!).
     """
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    font_path = _ensure_sinhala_font() if lang == "si" else _ensure_english_font()
-    top_font_sz = int(w * 0.056) if lang == "si" else int(w * 0.058)
-    bot_font_sz = int(w * 0.040)
+    si_path = _ensure_sinhala_font()
+    en_path = _ensure_english_font()
+    top_sz = int(w * 0.056) if lang == "si" else int(w * 0.058)
+    bot_sz = int(w * 0.038)
 
-    top_font = _load_font(font_path, top_font_sz)
-    bot_font = _load_font(font_path, bot_font_sz)
+    top_si = _load_font(si_path, top_sz)
+    top_en = _load_font(en_path, top_sz)
+    bot_si = _load_font(si_path, bot_sz)
+    bot_en = _load_font(en_path, bot_sz)
 
-    # 1. Top Hook Pill Banner (safely below TikTok top UI bar)
+    # 1. Top Hook Pill Banner
     if ADD_HOOK_OVERLAY and hook_top:
         clean_top = re.sub(r"[\U00010000-\U0010FFFF]", "", hook_top).strip() or hook_top
         max_tw = int(w * 0.84)
-        lines = _wrap_text(draw, clean_top, top_font, max_tw)
+        lines = _wrap_text_mixed(draw, clean_top, top_si, top_en, max_tw, stroke_w=4)
         if lines:
             line_heights = []
             max_lw = 0
             for ln in lines:
-                b = draw.textbbox((0, 0), ln, font=top_font, stroke_width=4)
-                max_lw = max(max_lw, b[2] - b[0])
-                line_heights.append(b[3] - b[1])
+                lw, lh = _measure_mixed(draw, ln, top_si, top_en, stroke_w=4)
+                max_lw = max(max_lw, lw)
+                line_heights.append(max(lh, top_sz))
             line_gap = 14
             total_th = sum(line_heights) + line_gap * (len(lines) - 1)
-            pad_x, pad_y = 38, 26
-            box_w = min(w - 60, max_lw + pad_x * 2)
+            pad_x, pad_y = 34, 24
+            box_w = min(w - 50, max_lw + pad_x * 2)
             box_h = total_th + pad_y * 2
             bx1 = (w - box_w) // 2
             by1 = int(h * 0.085)
 
-            # Soft dark glowing backdrop pill
             pill = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             pd = ImageDraw.Draw(pill)
             pd.rounded_rectangle(
                 [bx1, by1, bx1 + box_w, by1 + box_h],
-                radius=26,
-                fill=(10, 10, 14, 215),
-                outline=(255, 220, 40, 230),
+                radius=24,
+                fill=(10, 10, 14, 220),
+                outline=(255, 220, 40, 235),
                 width=4,
             )
             img = Image.alpha_composite(img, pill)
@@ -927,47 +1052,32 @@ def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
 
             cur_y = by1 + pad_y
             for i, ln in enumerate(lines):
-                b = draw.textbbox((0, 0), ln, font=top_font, stroke_width=4)
-                lw = b[2] - b[0]
+                lw, _ = _measure_mixed(draw, ln, top_si, top_en, stroke_w=4)
                 lx = (w - lw) // 2
                 fill_col = (255, 240, 40, 255) if i == len(lines) - 1 and len(lines) > 1 else (255, 255, 255, 255)
-                draw.text(
-                    (lx, cur_y),
-                    ln,
-                    font=top_font,
-                    fill=fill_col,
-                    stroke_width=4,
-                    stroke_fill=(0, 0, 0, 255),
-                )
+                _draw_mixed(draw, lx, cur_y, ln, top_si, top_en, fill=fill_col, stroke_w=4, stroke_fill=(0, 0, 0, 255))
                 cur_y += line_heights[i] + line_gap
 
-    # 2. Bottom Retention Prompt (safely above TikTok caption/buttons zone)
+    # 2. Bottom Retention Prompt (mixed-font safe, ZERO tofu boxes!)
     if ADD_HOOK_OVERLAY and hook_bottom:
         clean_bot = re.sub(r"[\U00010000-\U0010FFFF]", "", hook_bottom).strip() or hook_bottom
-        b = draw.textbbox((0, 0), clean_bot, font=bot_font, stroke_width=3)
-        bw, bh = b[2] - b[0], b[3] - b[1]
+        bw, bh = _measure_mixed(draw, clean_bot, bot_si, bot_en, stroke_w=3)
+        bh = max(bh, bot_sz)
         bx = (w - bw) // 2
         by = int(h * 0.79)
         draw.rounded_rectangle(
-            [bx - 26, by - 14, bx + bw + 26, by + bh + 18],
+            [max(18, bx - 24), by - 14, min(w - 18, bx + bw + 24), by + bh + 18],
             radius=18,
-            fill=(0, 0, 0, 180),
+            fill=(0, 0, 0, 190),
         )
-        draw.text(
-            (bx, by),
-            clean_bot,
-            font=bot_font,
-            fill=(255, 255, 255, 245),
-            stroke_width=3,
-            stroke_fill=(0, 0, 0, 255),
-        )
+        _draw_mixed(draw, bx, by, clean_bot, bot_si, bot_en, fill=(255, 255, 255, 245), stroke_w=3, stroke_fill=(0, 0, 0, 255))
 
     # 3. Optional Brand Watermark
     if BRAND_WATERMARK:
-        wm_font = _load_font(_ensure_english_font(), int(w * 0.028))
+        wm_font = _load_font(en_path, int(w * 0.028))
         wb = draw.textbbox((0, 0), BRAND_WATERMARK, font=wm_font, stroke_width=2)
         wx = (w - (wb[2] - wb[0])) // 2
-        wy = int(h * 0.84)
+        wy = int(h * 0.86)
         draw.text(
             (wx, wy),
             BRAND_WATERMARK,
@@ -978,7 +1088,6 @@ def build_tiktok_overlay_png(out_png, w, h, hook_top, hook_bottom, lang):
         )
 
     img.save(out_png)
-
 
 def _find_bgm():
     candidates = [BGM_FILE, "bgm.mp3", "bgm (11).mp3", "bgm.wav"]
@@ -1623,6 +1732,22 @@ def _process_telegram_bot_updates_once():
                 out_mp4 = os.path.join(wd, f"tiktok_reel_{msg_id}_part{idx}.mp4")
                 thumb_jpg = os.path.join(wd, f"thumb_{msg_id}_part{idx}.jpg")
                 clip_dur = clip["end_sec"] - clip["start_sec"]
+                # Let Gemini listen directly to this clip's audio for 100% spelling-accurate Sinhala/English caption!
+                gem_cap = generate_gemini_audio_caption(
+                    src_path, clip["start_sec"], clip["end_sec"], detected_lang, wd, clip_idx=idx, video_title=orig_name
+                )
+                if gem_cap:
+                    if gem_cap.get("hook_top"):
+                        clip["hook_top"] = gem_cap["hook_top"]
+                    if gem_cap.get("hook_bottom"):
+                        clip["hook_bottom"] = gem_cap["hook_bottom"]
+                    if gem_cap.get("title"):
+                        clip["title"] = gem_cap["title"]
+                    if gem_cap.get("caption"):
+                        clip["caption"] = gem_cap["caption"]
+                    if gem_cap.get("hashtags"):
+                        clip["hashtags"] = gem_cap["hashtags"]
+                    print(f"  Gemini Audio Hook -> {clip['hook_top']} | {clip['hook_bottom']}")
                 print(
                     f"Rendering Clip {idx}/{len(clips)}: "
                     f"{fmt_mmss(clip['start_sec'])} - {fmt_mmss(clip['end_sec'])} ({clip_dur:.1f}s)..."
